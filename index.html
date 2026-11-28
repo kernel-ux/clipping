@@ -251,7 +251,7 @@
           <label for="voiceUploadInput" class="shrink-0 cursor-pointer rounded-xl bg-zinc-800 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-yellow-400 hover:text-zinc-950">
             Upload Voice
           </label>
-          <input id="voiceUploadInput" type="file" accept="audio/*" class="hidden" />
+          <input id="voiceUploadInput" type="file" accept="audio/*,.mp3,.wav,.m4a,.ogg,.aac,.flac,.opus,.webm" class="hidden" />
         </div>
         <div class="flex items-center gap-2 rounded-xl bg-zinc-950/70 px-2.5 py-1.5">
           <span class="text-[11px] font-medium text-zinc-400">Voice Vol</span>
@@ -1627,12 +1627,13 @@
       return { start: s, end: e, active: true };
     }
 
-    // Trim silence from any word box using 5ms speech + fricative detection
+    // Trim silence from any word box using 5ms speech + fricative detection (with cached voice features when available)
     function trimWordToSpeechBounds(pcm, startSec, endSec, wordText, sampleRate = 16000, features = null) {
-      const feat = features || (pcm?.length ? computeAcousticFeatures5ms(pcm, sampleRate) : null);
+      if (!pcm || !pcm.length) return { start: startSec, end: endSec };
+      const feat = features || ((state.voiceover?.pcm16k === pcm) ? getVoiceAcousticFeatures() : computeAcousticFeatures5ms(pcm, sampleRate));
       if (!feat) return { start: startSec, end: endSec };
       const bounds = findSpeechBounds5ms(feat, startSec, endSec);
-      if (bounds.active && bounds.end - bounds.start >= 0.04) {
+      if (bounds.active && bounds.end - bounds.start >= 0.045) {
         return {
           start: Number(bounds.start.toFixed(3)),
           end: Number(bounds.end.toFixed(3)),
@@ -2168,22 +2169,6 @@
       return out;
     }
 
-    // Whisper DTW often stretches a single word's timestamp backwards/forwards across an adjacent pause.
-    // Trim leading/trailing dead air from over-long word boxes to expose true spoken start/end & breath pauses!
-    function trimWordToSpeechBounds(pcm, startSec, endSec, wordText, sampleRate = 16000) {
-      if (!pcm || !pcm.length) return { start: startSec, end: endSec };
-      const feat = (state.voiceover?.pcm16k === pcm) ? getVoiceAcousticFeatures() : computeAcousticFeatures5ms(pcm, sampleRate);
-      if (!feat) return { start: startSec, end: endSec };
-      const bounds = findSpeechBounds5ms(feat, startSec, endSec);
-      if (bounds.active && bounds.end - bounds.start >= 0.045) {
-        return {
-          start: Number(bounds.start.toFixed(3)),
-          end: Number(bounds.end.toFixed(3)),
-        };
-      }
-      return { start: startSec, end: endSec };
-    }
-
     // Locate the real acoustic silence / breathing pocket [breathStart, breathEnd] around a cut timestamp
     function findAcousticBreathPocket(pcm, approxCutSec, minT, maxT, searchRad = 0.25, sampleRate = 16000) {
       if (!pcm || !pcm.length) return null;
@@ -2241,7 +2226,9 @@
     }
 
     async function loadVoiceoverBlob(blob, name = 'voiceover.wav', existingId = null, skipSave = false) {
+      const prevVoiceInfo = el.voiceInfoText.textContent;
       try {
+        el.voiceInfoText.textContent = `Decoding ${name}...`;
         pausePlayback();
         const audioBuffer = await decodeAudioBlob(blob);
         const pcm16k = await extractMono16kPcm(audioBuffer);
@@ -2291,6 +2278,9 @@
         renderPreviewFrame(state.currentTime);
       } catch (err) {
         console.error('loadVoiceoverBlob error:', err);
+        el.voiceInfoText.textContent = state.voiceover
+          ? `${state.voiceover.name} · ${formatTime(state.voiceover.duration)}`
+          : (prevVoiceInfo && !prevVoiceInfo.startsWith('Decoding ') ? prevVoiceInfo : 'Drop MP3/WAV here or click Upload');
         showToast('Could not decode voiceover audio file.', 'error');
       }
     }
@@ -7518,13 +7508,15 @@
     el.cancelProcessBtn.addEventListener('click', () => { state.exportCancelled = true; });
 
     // Dedicated Voice & BGM Drag-and-Drop Support
+    const isAudioFile = (f) => !!f && (String(f.type || '').startsWith('audio/') || /\.(mp3|wav|m4a|ogg|aac|flac|opus|webm|weba)$/i.test(f.name || ''));
     el.voiceDropZone.addEventListener('dragover', (e) => { e.preventDefault(); el.voiceDropZone.classList.add('border-yellow-400'); });
     el.voiceDropZone.addEventListener('dragleave', () => { el.voiceDropZone.classList.remove('border-yellow-400'); });
     el.voiceDropZone.addEventListener('drop', async (e) => {
       e.preventDefault();
       el.voiceDropZone.classList.remove('border-yellow-400');
-      const file = Array.from(e.dataTransfer?.files || []).find((f) => f.type.startsWith('audio/'));
+      const file = Array.from(e.dataTransfer?.files || []).find(isAudioFile);
       if (file) await loadVoiceoverBlob(file, file.name);
+      else showToast('Please drop a valid MP3/WAV/audio file.', 'error');
     });
 
     el.bgmDropZone.addEventListener('dragover', (e) => { e.preventDefault(); el.bgmDropZone.classList.add('border-yellow-400'); });
@@ -7532,7 +7524,7 @@
     el.bgmDropZone.addEventListener('drop', async (e) => {
       e.preventDefault();
       el.bgmDropZone.classList.remove('border-yellow-400');
-      const file = Array.from(e.dataTransfer?.files || []).find((f) => f.type.startsWith('audio/'));
+      const file = Array.from(e.dataTransfer?.files || []).find(isAudioFile);
       if (file) await loadBgmBlob(file, file.name);
     });
 
