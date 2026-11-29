@@ -5368,6 +5368,177 @@
       return refineWordsWith5msAcoustics(words, pcm, feat, { ctcMode: false });
     }
 
+    // Cross-check Whisper's spoken words against the pasted/scene script so misspellings (names, tech terms, slang,
+    // punctuation, capitals) are replaced accurately with the script's canonical spelling while keeping exact timing.
+    function correctWordsWithScriptSpelling(whisperWords, rawScriptText) {
+      if (!Array.isArray(whisperWords) || !whisperWords.length) return whisperWords;
+      const rawTokens = String(rawScriptText || '').replace(/\s+/g, ' ').trim().split(/\s+/).filter(Boolean);
+      if (!rawTokens.length) return whisperWords;
+
+      const cleanKey = (w) => {
+        const k = String(w || '').toLowerCase().replace(/’/g, "'").replace(/[^a-z0-9]/g, '');
+        return NUM_WORDS[k] || k;
+      };
+      const phoneticSkeleton = (c) => {
+        if (!c) return '';
+        let p = c
+          .replace(/ph/g, 'f')
+          .replace(/gh/g, '')
+          .replace(/kn/g, 'n')
+          .replace(/wr/g, 'r')
+          .replace(/wh/g, 'w')
+          .replace(/ck/g, 'k')
+          .replace(/qu/g, 'kw')
+          .replace(/c([eiy])/g, 's$1')
+          .replace(/c/g, 'k')
+          .replace(/z/g, 's')
+          .replace(/([a-z0-9])\1+/g, '$1');
+        return p.length > 2 ? p[0] + p.slice(1).replace(/[aeiou]/g, '') : p;
+      };
+      const pairSim = (sObj, wObj) => {
+        if (!sObj.clean || !wObj.clean) return 0;
+        if (sObj.clean === wObj.clean) return 1;
+        const s1 = tokenSimilarity(sObj.clean, wObj.clean);
+        const s2 = (sObj.skel && wObj.skel) ? tokenSimilarity(sObj.skel, wObj.skel) * 0.88 : 0;
+        return Math.max(s1, s2);
+      };
+
+      const S = rawTokens.map((raw) => {
+        const clean = cleanKey(raw);
+        return { raw, clean, skel: phoneticSkeleton(clean) };
+      });
+      const W = whisperWords.map((w) => {
+        const clean = cleanKey(w.text);
+        return { orig: w, clean, skel: phoneticSkeleton(clean) };
+      });
+
+      const M = S.length, N = W.length;
+      const dp = Array.from({ length: M + 1 }, () => new Float32Array(N + 1));
+      const bt = Array.from({ length: M + 1 }, () => new Uint8Array(N + 1));
+      const gapPen = -0.82;
+      for (let i = 1; i <= M; i++) { dp[i][0] = i * gapPen; bt[i][0] = 2; }
+      for (let j = 1; j <= N; j++) { dp[0][j] = j * gapPen; bt[0][j] = 3; }
+
+      for (let i = 1; i <= M; i++) {
+        for (let j = 1; j <= N; j++) {
+          const sim = pairSim(S[i - 1], W[j - 1]);
+          const posDiff = Math.abs(i / M - j / N);
+          const matchScore = (sim >= 0.48 ? sim * 3.0 - 0.14 * posDiff : -1.05);
+          const diag = dp[i - 1][j - 1] + matchScore;
+          const up = dp[i - 1][j] + gapPen;
+          const left = dp[i][j - 1] + gapPen;
+          if (diag >= up && diag >= left) { dp[i][j] = diag; bt[i][j] = 1; }
+          else if (up >= left) { dp[i][j] = up; bt[i][j] = 2; }
+          else { dp[i][j] = left; bt[i][j] = 3; }
+        }
+      }
+
+      const anchors = [];
+      let i = M, j = N;
+      while (i > 0 || j > 0) {
+        const move = bt[i][j];
+        if (move === 1 && i > 0 && j > 0) {
+          const sim = pairSim(S[i - 1], W[j - 1]);
+          if (sim >= 0.48) anchors.push({ sIdx: i - 1, wIdx: j - 1, sim });
+          i--; j--;
+        } else if (move === 2 && i > 0) {
+          i--;
+        } else {
+          j--;
+        }
+      }
+      anchors.reverse();
+
+      const minMatch = Math.max(2, Math.floor(Math.min(M, N) * 0.42));
+      if (anchors.length < minMatch) return whisperWords;
+
+      const out = [];
+      const emitBetween = (sStart, sEnd, wStart, wEnd, prevAnc = null) => {
+        let sCount = sEnd - sStart;
+        let wLocStart = wStart;
+        let wCount = wEnd - wLocStart;
+        if (wCount <= 0) return;
+
+        // Absorb split trailing fragment(s) into previous anchor (e.g. Whisper "insta" + "gram" -> script "Instagram")
+        if (sCount === 0 && prevAnc && out.length) {
+          const prevScriptClean = S[prevAnc.sIdx].clean;
+          const prevWClean = W[prevAnc.wIdx].clean;
+          let combined = prevWClean;
+          while (wLocStart < wEnd) {
+            const nextComb = combined + W[wLocStart].clean;
+            if (tokenSimilarity(prevScriptClean, nextComb) > tokenSimilarity(prevScriptClean, combined)) {
+              out[out.length - 1].end = whisperWords[wLocStart].end;
+              combined = nextComb;
+              wLocStart++;
+              wCount--;
+            } else {
+              break;
+            }
+          }
+          if (wCount <= 0) return;
+        }
+
+        if (sCount <= 0 || sCount > 4 || wCount > 4) {
+          for (let wk = wLocStart; wk < wEnd; wk++) out.push({ ...whisperWords[wk] });
+          return;
+        }
+        // Equal-length short span cleanly bracketed by aligned anchors -> replace with canonical script spelling
+        if (sCount === wCount) {
+          for (let k = 0; k < wCount; k++) {
+            out.push({ ...whisperWords[wLocStart + k], text: S[sStart + k].raw });
+          }
+          return;
+        }
+        // Whisper split one script word into 2-3 chunks (e.g. "20 26" -> "2026")
+        if (sCount === 1 && wCount >= 2) {
+          const joinedClean = W.slice(wLocStart, wEnd).map((x) => x.clean).join('');
+          if (tokenSimilarity(S[sStart].clean, joinedClean) >= 0.45 || Math.abs(S[sStart].clean.length - joinedClean.length) <= 4) {
+            out.push({
+              text: S[sStart].raw,
+              start: whisperWords[wLocStart].start,
+              end: whisperWords[wEnd - 1].end,
+            });
+            return;
+          }
+        }
+        // Whisper merged multiple script words into one token -> split timestamp proportionally
+        if (wCount === 1 && sCount >= 2) {
+          const orig = whisperWords[wLocStart];
+          const weights = S.slice(sStart, sEnd).map((x) => Math.max(1, x.clean.length));
+          const tot = weights.reduce((a, b) => a + b, 0);
+          let cur = orig.start;
+          const span = Math.max(0.06, orig.end - orig.start);
+          for (let k = 0; k < sCount; k++) {
+            const nxt = k === sCount - 1 ? orig.end : Number((cur + span * (weights[k] / tot)).toFixed(3));
+            out.push({ text: S[sStart + k].raw, start: cur, end: Math.max(cur + 0.03, nxt) });
+            cur = nxt;
+          }
+          return;
+        }
+        for (let wk = wLocStart; wk < wEnd; wk++) out.push({ ...whisperWords[wk] });
+      };
+
+      let sCur = 0, wCur = 0, prevAnc = null;
+      for (const anc of anchors) {
+        emitBetween(sCur, anc.sIdx, wCur, anc.wIdx, prevAnc);
+        out.push({ ...whisperWords[anc.wIdx], text: S[anc.sIdx].raw });
+        prevAnc = anc;
+        sCur = anc.sIdx + 1;
+        wCur = anc.wIdx + 1;
+      }
+      emitBetween(sCur, M, wCur, N, prevAnc);
+
+      for (let k = 1; k < out.length; k++) {
+        if (out[k].start < out[k - 1].end) {
+          out[k].start = out[k - 1].end;
+        }
+        if (out[k].end <= out[k].start) {
+          out[k].end = Number((out[k].start + 0.04).toFixed(3));
+        }
+      }
+      return out.length ? out : whisperWords;
+    }
+
     async function runTranscribeAndSync() {
       if (!state.voiceover?.pcm16k) {
         showToast('Upload a voiceover audio file first!', 'error');
@@ -5398,6 +5569,19 @@
 
         let words = repairAndExtractWhisperWords(result, state.voiceover.duration, state.voiceover.pcm16k, true);
         if (!words.length) throw new Error('No speech detected in audio');
+
+        // Cross-check Whisper transcription against script cues / pasted script BEFORE CTC forced alignment
+        const canonicalParts = state.images
+          .filter((im) => !im.autoCue && im.cueSource !== 'whisper' && (im.scriptCue || '').trim().length > 0)
+          .map((im) => im.scriptCue.trim());
+        const canonicalScript = canonicalParts.length >= Math.max(1, Math.ceil(state.images.length * 0.5))
+          ? canonicalParts.join(' ')
+          : ((el.scriptInput.value || '').trim()
+            ? parseScriptEntries(el.scriptInput.value).entries.map((e) => e.text).join(' ')
+            : '');
+        if (canonicalScript) {
+          words = correctWordsWithScriptSpelling(words, canonicalScript);
+        }
 
         const features = getVoiceAcousticFeatures();
         let usedCtc = false;
