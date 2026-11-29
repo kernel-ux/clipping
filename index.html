@@ -844,6 +844,7 @@
 
     let saveTimer = null;
     let scriptSyncTimer = null;
+    let studioResetEpoch = 0;
     let whisperWorker = null;
     let mainThreadWhisperPipeline = null;
 
@@ -1138,15 +1139,17 @@
     }
 
     async function restoreProjectFromDB() {
+      const myEpoch = studioResetEpoch;
       try {
         const db = await openStudioDB();
+        if (myEpoch !== studioResetEpoch) return false;
         const saved = await new Promise((resolve, reject) => {
           const tx = db.transaction('projects', 'readonly');
           const req = tx.objectStore('projects').get('current');
           req.onsuccess = () => resolve(req.result || null);
           req.onerror = () => reject(req.error);
         });
-        if (!saved) return false;
+        if (!saved || myEpoch !== studioResetEpoch) return false;
 
         el.scriptInput.value = saved.scriptText || '';
         updateScriptLineHint();
@@ -1198,24 +1201,35 @@
         if (Array.isArray(saved.imagesMeta) && saved.imagesMeta.length) {
           const restoredImages = [];
           for (const meta of saved.imagesMeta) {
+            if (myEpoch !== studioResetEpoch) return false;
             const blob = await loadMediaBlobFromDB(meta.id);
-            if (!blob) continue;
+            if (!blob || myEpoch !== studioResetEpoch) continue;
             const url = URL.createObjectURL(blob);
             const thumbUrl = await makeThumbnailDataUrl(blob);
+            if (myEpoch !== studioResetEpoch) { URL.revokeObjectURL(url); return false; }
             restoredImages.push({ ...meta, blob, url, thumbUrl });
+          }
+          if (myEpoch !== studioResetEpoch) {
+            for (const im of restoredImages) { if (im.url) URL.revokeObjectURL(im.url); }
+            return false;
           }
           state.images = restoredImages;
           await preloadBitmaps();
+          if (myEpoch !== studioResetEpoch) return false;
         }
 
         if (saved.voiceoverMeta?.id) {
           const vBlob = await loadMediaBlobFromDB(saved.voiceoverMeta.id);
+          if (myEpoch !== studioResetEpoch) return false;
           if (vBlob) await loadVoiceoverBlob(vBlob, saved.voiceoverMeta.name, saved.voiceoverMeta.id, true);
+          if (myEpoch !== studioResetEpoch) return false;
         }
 
         if (saved.bgmMeta?.id) {
           const bBlob = await loadMediaBlobFromDB(saved.bgmMeta.id);
+          if (myEpoch !== studioResetEpoch) return false;
           if (bBlob) await loadBgmBlob(bBlob, saved.bgmMeta.name, saved.bgmMeta.id, true);
+          if (myEpoch !== studioResetEpoch) return false;
         }
 
         // Auto-upgrade legacy saved projects (pre-v2 sync engine) onto 5ms acoustic alignment & balanced captions
@@ -2432,14 +2446,17 @@
     }
 
     async function handleImageFilesUpload(fileList) {
+      const uploadEpoch = studioResetEpoch;
       const files = Array.from(fileList || []).filter((f) => f.type.startsWith('image/'));
       if (!files.length) return;
 
       const batchItems = [];
       for (const file of files) {
+        if (uploadEpoch !== studioResetEpoch) return;
         const id = uid('img');
         const url = URL.createObjectURL(file);
         const thumbUrl = await makeThumbnailDataUrl(file);
+        if (uploadEpoch !== studioResetEpoch) { URL.revokeObjectURL(url); return; }
         const item = {
           id,
           name: file.name || `scene_${state.nextUploadSeq}.png`,
@@ -2466,6 +2483,7 @@
         await saveMediaBlobToDB(id, file, item.name);
       }
 
+      if (uploadEpoch !== studioResetEpoch) return;
       const sortedBatch = sortImageItems(batchItems, state.uploadOrderMode);
       state.images.push(...sortedBatch);
       state.lastBatchIds = sortedBatch.map((x) => x.id);
@@ -2480,6 +2498,7 @@
       });
 
       await preloadBitmaps();
+      if (uploadEpoch !== studioResetEpoch) return;
       distributeScriptToScenesIfNeeded();
       realignCurrentTimeline();
 
@@ -7630,6 +7649,7 @@
     }
 
     async function resetProjectState(silent = false) {
+      studioResetEpoch++;
       if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
       if (scriptSyncTimer) { clearTimeout(scriptSyncTimer); scriptSyncTimer = null; }
       pausePlayback();
@@ -7648,8 +7668,16 @@
       state.speechSegments = [];
       state.rawWhisperWords = [];
       state.hasWhisperWords = false;
+      state.lastSyncMode = 'Pause Engine';
       state.captions = [];
       state.captionsManuallyEdited = false;
+      state.syncOffsetSec = 0;
+      state.imageOffsetSec = 0;
+      state.captionOffsetSec = 0;
+      state.uploadOrderMode = 'smart';
+      state.scriptSplitMode = 'auto';
+      state.respectScriptTimeline = false;
+      state.nextUploadSeq = 1;
       state.currentTime = 0;
       state.lastBatchIds = [];
       state.tapOrderMode = false;
@@ -7662,6 +7690,12 @@
       el.removeBgmBtn.classList.add('hidden');
       el.whisperStatusText.textContent = 'Ready to sync';
       el.scriptInput.value = '';
+      el.uploadOrderSelect.value = 'smart';
+      if (el.scriptSplitModeSelect) el.scriptSplitModeSelect.value = 'auto';
+      if (el.respectTimelineCheck) el.respectTimelineCheck.checked = false;
+      el.syncOffsetSlider.value = '0'; el.syncOffsetValue.textContent = '0.00s';
+      el.imageOffsetSlider.value = '0'; el.imageOffsetValue.textContent = '0.00s';
+      el.captionOffsetSlider.value = '0'; el.captionOffsetValue.textContent = '0.00s';
       updateScriptLineHint();
       el.batchOrderBar.classList.add('hidden');
       el.tapOrderBanner.classList.add('hidden');
@@ -8367,8 +8401,11 @@
 
     // Boot Studio
     (async function initStudio() {
+      const bootEpoch = studioResetEpoch;
       applyPreviewCanvasResolution();
       const restored = await restoreProjectFromDB();
+      document.documentElement.dataset.faStudioBootReady = '1';
+      if (bootEpoch !== studioResetEpoch) return;
       renderAllUI();
       renderPreviewFrame(0);
       if (restored) showToast('Restored your saved session!', 'success');
