@@ -3414,9 +3414,56 @@
               expanded.push({ text: pieces[p], start: segStart, end: segEnd, hasTime: segStart !== null });
             }
           }
+          if (expanded.length > n) {
+            const expWeights = expanded.map((x) => Math.max(4, x.text.replace(/[^a-z0-9]/gi, '').length));
+            const grouped = groupUnitsBalancedDP(expanded, expWeights, n);
+            if (grouped.length === n) {
+              const slots = grouped.map((bucket) => {
+                const firstT = bucket.find((b) => typeof b.start === 'number')?.start ?? null;
+                const lastT = [...bucket].reverse().find((b) => typeof b.end === 'number')?.end ?? null;
+                return { text: bucket.map((b) => b.text).join(' '), start: firstT, end: lastT, hasTime: firstT !== null };
+              });
+              return { slots, entriesCount: entries.length, hasTimeline: true, detectedFormat, strategy: 'timed-split' };
+            }
+          }
+          while (expanded.length < n) {
+            let bestIdx = -1;
+            let bestWords = 1;
+            for (let i = 0; i < expanded.length; i++) {
+              const wc = expanded[i].text.trim().split(/\s+/).filter(Boolean).length;
+              if (wc > bestWords) { bestWords = wc; bestIdx = i; }
+            }
+            if (bestIdx === -1) break;
+            const target = expanded[bestIdx];
+            const sub = splitSentenceIntoClauses(target.text, 2);
+            const parts = sub.length === 2 ? sub : (() => {
+              const ws = target.text.trim().split(/\s+/).filter(Boolean);
+              const mid = Math.ceil(ws.length / 2);
+              return [ws.slice(0, mid).join(' '), ws.slice(mid).join(' ')].filter(Boolean);
+            })();
+            if (parts.length < 2) break;
+            const hasT = typeof target.start === 'number' && typeof target.end === 'number' && target.end > target.start;
+            const w0 = Math.max(2, parts[0].replace(/[^a-z0-9]/gi, '').length);
+            const w1 = Math.max(2, parts[1].replace(/[^a-z0-9]/gi, '').length);
+            const midT = hasT ? Number((target.start + (target.end - target.start) * (w0 / (w0 + w1))).toFixed(3)) : null;
+            expanded.splice(
+              bestIdx,
+              1,
+              { text: parts[0], start: target.start, end: midT, hasTime: hasT },
+              { text: parts[1], start: midT, end: target.end, hasTime: hasT }
+            );
+          }
           if (expanded.length === n) {
             return { slots: expanded, entriesCount: entries.length, hasTimeline: true, detectedFormat, strategy: 'timed-split' };
           }
+        }
+
+        if (entries.length < n) {
+          const slots = Array.from({ length: n }, (_, i) => {
+            const e = entries[Math.min(i, entries.length - 1)];
+            return { text: e.text, start: e.start, end: e.end, hasTime: e.hasTime };
+          });
+          return { slots, entriesCount: entries.length, hasTimeline: true, detectedFormat, strategy: 'timed-split' };
         }
 
         // More timed entries than scenes: DP group whole timed entries cleanly
@@ -3934,10 +3981,21 @@
         const prev = curSpan[curSpan.length - 1];
         const gap = prev ? w.start - prev.end : 0;
         const hitLockedCut = lockedCutWordIndices.has(i);
-        const crossedScene = hitLockedCut || (
-          lockedCutWordIndices.size === 0 && prev &&
-          getSceneIdxForTime((prev.start + prev.end) * 0.5) !== getSceneIdxForTime((w.start + w.end) * 0.5)
-        );
+        let crossedUnlockedScene = false;
+        if (!hitLockedCut && prev) {
+          const prevScene = getSceneIdxForTime((prev.start + prev.end) * 0.5);
+          const curScene = getSceneIdxForTime((w.start + w.end) * 0.5);
+          if (curScene > prevScene) {
+            for (let sc = prevScene + 1; sc <= curScene; sc++) {
+              const scLock = images[sc]?.lockedWordIdx;
+              if (!(typeof scLock === 'number' && scLock > 0)) {
+                crossedUnlockedScene = true;
+                break;
+              }
+            }
+          }
+        }
+        const crossedScene = hitLockedCut || crossedUnlockedScene;
         if (curSpan.length && (crossedScene || gap > 0.30)) {
           spans.push(curSpan);
           curSpan = [];
@@ -4450,6 +4508,10 @@
       images[0].matchScore = 1.0;
 
       let prevCutAudioIdx = 0;
+      const cumWeightBefore = new Array(N + 1).fill(0);
+      for (let idx = 0; idx < N; idx++) cumWeightBefore[idx + 1] = cumWeightBefore[idx] + sceneWordWeights[idx];
+      let prevAnchorS = 0;
+      let prevAnchorT = 0;
 
       const weightedMedian = (votes) => {
         if (!votes.length) return null;
@@ -4470,6 +4532,8 @@
           images[s].matchScore = 1.0;
           const approxA = audioExpanded.findIndex((ae) => whisperWords[ae.wIdx].start >= images[s].start);
           if (approxA !== -1) prevCutAudioIdx = Math.max(prevCutAudioIdx + 1, approxA);
+          prevAnchorS = s;
+          prevAnchorT = images[s].start;
           continue;
         }
 
@@ -4540,8 +4604,8 @@
               const pW = whisperWords[wi - 1];
               const nW = whisperWords[wi];
               const gap = Math.max(0, nW.start - pW.end);
-              const sent = /[.!?]["'”’)]*$/.test(pW.text.trim()) ? 1.4 : /[,;:—–]["'”’)]*$/.test(pW.text.trim()) ? 0.5 : 0;
-              const sc = sent + Math.min(1.2, gap * 3.5) - Math.abs(a - baseCand) * 0.25;
+              const sent = /[.!?]["'”’)]*$/.test(pW.text.trim()) ? 1.85 : /[,;:—–]["'”’)]*$/.test(pW.text.trim()) ? 0.55 : 0;
+              const sc = sent + Math.min(1.3, gap * 3.5) - Math.abs(a - baseCand) * 0.22;
               if (sc > bestScore) { bestScore = sc; bestIdx = a; }
             }
             cutAudioIdx = bestIdx;
@@ -4556,22 +4620,30 @@
           const clampedIdx = Math.max(prevCutAudioIdx + 1, Math.min(K - (N - s), cutAudioIdx));
           let wIdx = audioExpanded[clampedIdx].wIdx;
 
-          // Only do ±1 word polish when we did NOT have an exact contiguous boundary lock!
-          if (!exactContiguousLock && wIdx > 0 && wIdx < whisperWords.length) {
-            let bestWIdx = wIdx;
-            let bestBoundaryBonus = -1;
-            for (let cand = Math.max(1, wIdx - 1); cand <= Math.min(whisperWords.length - 1, wIdx + 1); cand++) {
-              const pWord = whisperWords[cand - 1];
-              const nWord = whisperWords[cand];
-              const g = Math.max(0, nWord.start - pWord.end);
-              const isSent = /[.!?]["'”’)]*$/.test(pWord.text.trim()) ? 1.15 : /[,;:]["'”’)]*$/.test(pWord.text.trim()) ? 0.30 : 0;
-              const bonus = isSent + Math.min(1.0, g * 2.8) - Math.abs(cand - wIdx) * 0.45;
-              if (bonus > bestBoundaryBonus) {
-                bestBoundaryBonus = bonus;
-                bestWIdx = cand;
+          // Polish ±1 word boundary cleanly: always when non-contiguous, or on exact lock if an adjacent neighbor has a crisp sentence break
+          if (wIdx > 0 && wIdx < whisperWords.length) {
+            const curPrevW = whisperWords[wIdx - 1];
+            const curNextW = whisperWords[wIdx];
+            const curGap = Math.max(0, curNextW.start - curPrevW.end);
+            const curIsSent = /[.!?]["'”’)]*$/.test(curPrevW.text.trim());
+            const allowPolish = !exactContiguousLock || (!curIsSent && curGap < 0.035);
+            if (allowPolish) {
+              let bestWIdx = wIdx;
+              let bestBoundaryBonus = -1;
+              for (let cand = Math.max(1, wIdx - 1); cand <= Math.min(whisperWords.length - 1, wIdx + 1); cand++) {
+                const pWord = whisperWords[cand - 1];
+                const nWord = whisperWords[cand];
+                const g = Math.max(0, nWord.start - pWord.end);
+                const isSent = /[.!?]["'”’)]*$/.test(pWord.text.trim()) ? 1.25 : /[,;:]["'”’)]*$/.test(pWord.text.trim()) ? 0.30 : 0;
+                const bonus = isSent + Math.min(1.0, g * 2.8) - Math.abs(cand - wIdx) * 0.45;
+                if (bonus > bestBoundaryBonus) {
+                  bestBoundaryBonus = bonus;
+                  bestWIdx = cand;
+                }
               }
+              const minRequired = exactContiguousLock ? 1.35 : 0.70;
+              if (bestBoundaryBonus > minRequired) wIdx = bestWIdx;
             }
-            if (bestBoundaryBonus > 0.70) wIdx = bestWIdx;
           }
 
           const wStart = whisperWords[wIdx].start;
@@ -4579,17 +4651,25 @@
           const gap = Math.max(0, wStart - prevEnd);
           const cutT = gap > 0.04 ? prevEnd + gap * 0.50 : wStart;
           const expT = sceneExpectedFrac[s] * total;
+          const remWeight = Math.max(1, cumWeightBefore[N] - cumWeightBefore[prevAnchorS]);
+          const segWeight = Math.max(1, cumWeightBefore[s] - cumWeightBefore[prevAnchorS]);
+          const anchorExpT = prevAnchorT + (total - prevAnchorT) * (segWeight / remWeight);
+          const remScenes = Math.max(1, N - prevAnchorS);
           const maxDrift = Math.max(4.5, (total / N) * 2.2);
+          const maxAnchorDrift = Math.max(4.2, ((total - prevAnchorT) / remScenes) * 2.3);
           const strongConsensus = exactContiguousLock || rFound >= 2 || (rFound >= 1 && lFound >= 1);
           const fitsRemainingBudget = cutT <= total - (N - s) * minSlotFloor;
-          const outlierJump = Math.abs(cutT - expT) > maxDrift && !(strongConsensus && rFound >= 2 && lFound >= 1);
+          const bothFar = Math.abs(cutT - anchorExpT) > maxAnchorDrift && Math.abs(cutT - expT) > maxDrift;
+          const outlierJump = bothFar && !(strongConsensus && rFound >= 2 && lFound >= 1);
 
           // Never let an outlier/low-confidence match hijack prevCutAudioIdx or starve later scenes!
-          if (fitsRemainingBudget && !outlierJump && (strongConsensus || Math.abs(cutT - expT) <= maxDrift * 0.65)) {
+          if (fitsRemainingBudget && !outlierJump && (strongConsensus || Math.abs(cutT - anchorExpT) <= maxAnchorDrift * 0.72 || Math.abs(cutT - expT) <= maxDrift * 0.65)) {
             rawStarts[s] = cutT;
             lockedWordIndices[s] = wIdx;
             images[s].matchScore = strongConsensus ? 0.96 : 0.82;
             prevCutAudioIdx = clampedIdx;
+            prevAnchorS = s;
+            prevAnchorT = cutT;
           } else {
             images[s].matchScore = 0;
           }
@@ -4598,7 +4678,8 @@
         }
       }
 
-      // Interpolate any unmatched scenes cleanly by script word weight between anchored neighbors
+      // Interpolate any unmatched scenes cleanly by script word weight inside actual Whisper word span between anchored neighbors
+      const interpFloor = Math.min(0.65, (total / N) * 0.40);
       for (let s = 1; s < N; s++) {
         if (rawStarts[s] !== null) continue;
         let prevS = s - 1;
@@ -4612,19 +4693,37 @@
           if (k < s) wBefore += sceneWordWeights[k];
           wSpan += sceneWordWeights[k];
         }
-        let estT = t0 + (t1 - t0) * (wBefore / Math.max(1, wSpan));
-        // Snap estimated cut to the nearest real Whisper breath pause within ±0.40s
+        const frac = wBefore / Math.max(1, wSpan);
+        const wLo = prevS === 0
+          ? 0
+          : (typeof lockedWordIndices[prevS] === 'number'
+            ? lockedWordIndices[prevS] + 1
+            : Math.max(1, whisperWords.findIndex((w) => (w.start + w.end) * 0.5 >= t0)));
+        const wHi = nextS >= N
+          ? whisperWords.length - 1
+          : (typeof lockedWordIndices[nextS] === 'number'
+            ? lockedWordIndices[nextS] - 1
+            : Math.min(whisperWords.length - 1, Math.max(wLo, whisperWords.findIndex((w) => w.start >= t1))));
+
+        const targetWIdx = wHi > wLo ? (wLo + frac * (wHi - wLo)) : null;
+        let estT = t0 + (t1 - t0) * frac;
+        if (targetWIdx !== null && whisperWords[Math.round(targetWIdx)]) {
+          estT = Math.max(t0 + interpFloor, Math.min(t1 - interpFloor, whisperWords[Math.round(targetWIdx)].start));
+        }
+
+        // Snap estimated cut to the cleanest Whisper sentence break / breath pause inside [t0 + floor, t1 - floor]
         let snappedT = estT;
         let snappedWIdx = null;
         let bestGapScore = -Infinity;
-        for (let w = 1; w < whisperWords.length; w++) {
+        const searchRadSec = Math.max(0.55, Math.min(1.35, (t1 - t0) * 0.26));
+        for (let w = Math.max(1, wLo); w <= Math.min(whisperWords.length - 1, wHi); w++) {
           const wt = whisperWords[w].start;
-          if (wt <= t0 + 0.30 || wt >= t1 - 0.30) continue;
+          if (wt <= t0 + interpFloor || wt >= t1 - interpFloor) continue;
           const dist = Math.abs(wt - estT);
-          if (dist > 0.40) continue;
+          if (dist > searchRadSec) continue;
           const gap = Math.max(0, wt - whisperWords[w - 1].end);
-          const sent = /[.!?]$/.test(whisperWords[w - 1].text.trim()) ? 1.0 : 0;
-          const sc = sent + gap * 2.5 - dist * 1.5;
+          const sent = /[.!?]["'”’)]*$/.test(whisperWords[w - 1].text.trim()) ? 1.35 : /[,;:—–]["'”’)]*$/.test(whisperWords[w - 1].text.trim()) ? 0.35 : 0;
+          const sc = sent + gap * 2.8 - (dist / searchRadSec) * 1.1;
           if (sc > bestGapScore) {
             bestGapScore = sc;
             snappedT = gap > 0.04 ? whisperWords[w - 1].end + gap * 0.50 : wt;
@@ -4947,8 +5046,9 @@
       for (let i = 1; i < state.speechSegments.length; i++) {
         const prevEnd = state.speechSegments[i - 1].end;
         const nextStart = state.speechSegments[i].start;
-        if (nextStart > prevEnd + 0.04) {
-          pauses.push((prevEnd + nextStart) * 0.5);
+        const gap = nextStart - prevEnd;
+        if (gap > 0.04) {
+          pauses.push({ t: (prevEnd + nextStart) * 0.5, gap });
         }
       }
 
@@ -4965,11 +5065,12 @@
         const lo = curStart + 14;
         const hi = curStart + 24;
         let cutSec = null;
-        let bestDist = Infinity;
+        let bestScore = -Infinity;
         for (const p of pauses) {
-          if (p >= lo && p <= hi) {
-            const d = Math.abs(p - targetCut);
-            if (d < bestDist) { bestDist = d; cutSec = p; }
+          if (p.t >= lo && p.t <= hi) {
+            // Strongly prefer real sentence pauses (>= 0.18s) over tiny 40ms consonant dips near 20s
+            const score = (p.gap >= 0.18 ? 1.5 : 0) + Math.min(0.60, p.gap) * 8.0 - Math.abs(p.t - targetCut) * 0.18;
+            if (score > bestScore) { bestScore = score; cutSec = p.t; }
           }
         }
         // Fallback when audio has steady noise/music: find the quietest 40ms energy valley in [lo, hi]
@@ -5083,10 +5184,13 @@
         if (res?.wordLevel === false) allWordLevel = false;
         if (res?.text) mergedTexts.push(String(res.text).trim());
         const raw = Array.isArray(res?.chunks) ? res.chunks : [];
+        const chunkEnd = ch.offsetSec + ch.duration;
         for (const item of raw) {
           const ts = Array.isArray(item.timestamp) ? item.timestamp : [null, null];
-          const s = typeof ts[0] === 'number' && Number.isFinite(ts[0]) ? ch.offsetSec + ts[0] : null;
-          const e = typeof ts[1] === 'number' && Number.isFinite(ts[1]) ? ch.offsetSec + ts[1] : null;
+          const sRaw = typeof ts[0] === 'number' && Number.isFinite(ts[0]) ? ch.offsetSec + ts[0] : null;
+          const eRaw = typeof ts[1] === 'number' && Number.isFinite(ts[1]) ? ch.offsetSec + ts[1] : null;
+          const s = sRaw !== null ? Math.max(ch.offsetSec, Math.min(chunkEnd, sRaw)) : null;
+          const e = eRaw !== null ? Math.max(ch.offsetSec, Math.min(chunkEnd, eRaw)) : null;
           mergedChunks.push({ text: item.text, timestamp: [s, e] });
         }
       }
@@ -6307,6 +6411,27 @@
       stretchedVoiceCache = null;
     }
 
+    function areChannelsIdentical(a, b) {
+      if (!a || !b || a.length !== b.length) return false;
+      const n = a.length;
+      if (n === 0) return true;
+      for (const idx of [0, n >> 2, n >> 1, (n * 3) >> 2, n - 1]) {
+        if (a[idx] !== b[idx]) return false;
+      }
+      return true;
+    }
+
+    function applySoftEdgeRamp(samples, sampleRate, fadeMs = 4) {
+      if (!samples || samples.length < 16) return samples;
+      const n = Math.min(Math.floor(samples.length * 0.25), Math.max(8, Math.round((sampleRate * fadeMs) / 1000)));
+      for (let i = 0; i < n; i++) {
+        const g = 0.5 * (1 - Math.cos((Math.PI * (i + 0.5)) / n));
+        samples[i] *= g;
+        samples[samples.length - 1 - i] *= g;
+      }
+      return samples;
+    }
+
     function getOrBuildStretchedVoiceBuffer(speed) {
       const vo = state.voiceover;
       if (!vo?.audioBuffer || vo.duration > 240) return null;
@@ -6323,9 +6448,13 @@
       const src = vo.audioBuffer;
       const sr = src.sampleRate;
       const chCount = Math.min(2, src.numberOfChannels || 1);
-      const stretchedChs = [];
-      for (let c = 0; c < chCount; c++) {
-        stretchedChs.push(wsolaTimeStretchChannel(src.getChannelData(c), sr, safeRate));
+      const ch0 = src.getChannelData(0);
+      const stretchedCh0 = applySoftEdgeRamp(wsolaTimeStretchChannel(ch0, sr, safeRate), sr, 4);
+      const stretchedChs = [stretchedCh0];
+      if (chCount > 1) {
+        const ch1 = src.getChannelData(1);
+        const sameMono = areChannelsIdentical(ch0, ch1);
+        stretchedChs.push(sameMono ? stretchedCh0 : applySoftEdgeRamp(wsolaTimeStretchChannel(ch1, sr, safeRate), sr, 4));
       }
       const outLen = stretchedChs[0].length;
       const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -6367,8 +6496,8 @@
         const usingWsola = !!stretchedBuf;
 
         const schedulePlayback = () => {
-          if (sessionId !== playbackSessionId || !state.isPlaying) return;
-          const startAt = webAudioCtx.currentTime + 0.012;
+          if (sessionId !== playbackSessionId || !state.isPlaying || activeAudioMode === 'html') return;
+          const startAt = webAudioCtx.currentTime + 0.045;
           activeAudioMode = usingWsola ? 'webaudio_wsola' : 'webaudio';
           webAudioStartCtxTime = startAt;
           webAudioStartOffset = clamped;
@@ -6694,17 +6823,67 @@
         let bestIn = Math.max(0, Math.min(input.length - 1, idealIn));
 
         if (outPos > 0 && prevInEnd + halfWin < input.length) {
-          const minCand = Math.max(0, idealIn - searchRad);
-          const maxCand = Math.min(input.length - halfWin - 1, idealIn + searchRad);
-          let bestCorr = -Infinity;
-          for (let cand = minCand; cand <= maxCand; cand += 4) {
-            let corr = 0;
-            for (let k = 0; k < halfWin; k += 4) {
-              corr += input[prevInEnd + k] * input[cand + k];
+          let eRef = 0;
+          for (let k = 0; k < halfWin; k += 4) {
+            const rv = input[prevInEnd + k];
+            eRef += rv * rv;
+          }
+
+          // Skip WSOLA shift on near-silence/attack onset so quiet speech starts NEVER phase-jump
+          if (eRef > 1e-5) {
+            const minCand = Math.max(0, idealIn - searchRad);
+            const maxCand = Math.min(input.length - halfWin - 1, idealIn + searchRad);
+            let bestScore = -Infinity;
+            const normRad = Math.max(1, searchRad);
+
+            // Coarse pass (step 4) using Normalized Cross-Correlation (NCC) + continuity bias
+            for (let cand = minCand; cand <= maxCand; cand += 4) {
+              let corr = 0;
+              let eCand = 0;
+              for (let k = 0; k < halfWin; k += 4) {
+                const a = input[prevInEnd + k];
+                const b = input[cand + k];
+                corr += a * b;
+                eCand += b * b;
+              }
+              if (eCand < 1e-6) continue;
+              const ncc = corr / Math.sqrt(eRef * eCand);
+              const score = ncc - 0.04 * (Math.abs(cand - idealIn) / normRad);
+              if (score > bestScore) {
+                bestScore = score;
+                bestIn = cand;
+              }
             }
-            if (corr > bestCorr) {
-              bestCorr = corr;
-              bestIn = cand;
+
+            // Fine 1-sample phase lock (±3 samples around coarse winner)
+            if (bestScore > -Infinity) {
+              const fLo = Math.max(minCand, bestIn - 3);
+              const fHi = Math.min(maxCand, bestIn + 3);
+              let eRefFine = 0;
+              for (let k = 0; k < halfWin; k += 2) {
+                const rv = input[prevInEnd + k];
+                eRefFine += rv * rv;
+              }
+              let fineBest = bestIn;
+              let fineScore = -Infinity;
+              for (let cand = fLo; cand <= fHi; cand++) {
+                let corr = 0;
+                let eCand = 0;
+                for (let k = 0; k < halfWin; k += 2) {
+                  const a = input[prevInEnd + k];
+                  const b = input[cand + k];
+                  corr += a * b;
+                  eCand += b * b;
+                }
+                if (eCand < 1e-6) continue;
+                const ncc = corr / Math.sqrt(Math.max(1e-8, eRefFine) * eCand);
+                const score = ncc - 0.04 * (Math.abs(cand - idealIn) / normRad);
+                if (score > fineScore) {
+                  fineScore = score;
+                  fineBest = cand;
+                }
+              }
+              bestIn = fineBest;
             }
           }
         }
@@ -6719,7 +6898,7 @@
       }
 
       for (let i = 0; i < outLen; i++) {
-        if (norm[i] > 1e-4) out[i] /= norm[i];
+        if (norm[i] > 1e-6) out[i] /= norm[i];
       }
       return out;
     }
@@ -6745,8 +6924,11 @@
 
       if (state.voiceover?.audioBuffer && !state.isMuted && state.voiceVolume > 0) {
         const resampled = await resampleTo48k(state.voiceover.audioBuffer);
-        const vL = wsolaTimeStretchChannel(resampled.getChannelData(0), targetSR, speed);
-        const vR = wsolaTimeStretchChannel(resampled.getChannelData(1), targetSR, speed);
+        const rL = resampled.getChannelData(0);
+        const rR = resampled.getChannelData(1);
+        const sameMono = areChannelsIdentical(rL, rR);
+        const vL = wsolaTimeStretchChannel(rL, targetSR, speed);
+        const vR = sameMono ? vL : wsolaTimeStretchChannel(rR, targetSR, speed);
         const vol = state.voiceVolume;
         const lim = Math.min(outFrames, vL.length);
         for (let i = 0; i < lim; i++) {
@@ -6771,6 +6953,8 @@
         mixL[i] = Math.max(-0.98, Math.min(0.98, mixL[i]));
         mixR[i] = Math.max(-0.98, Math.min(0.98, mixR[i]));
       }
+      applySoftEdgeRamp(mixL, targetSR, 4);
+      applySoftEdgeRamp(mixR, targetSR, 4);
       return { sampleRate: targetSR, left: mixL, right: mixR, length: outFrames };
     }
 
@@ -7014,7 +7198,7 @@
           });
           audioEncoder.configure(audioCodecCfg.encoder);
 
-          const chunkFrames = 4800;
+          const chunkFrames = 4096;
           for (let off = 0; off < mixed.length; off += chunkFrames) {
             if (state.exportCancelled) throw new Error('Export cancelled');
             if (audioFailure) throw asFailure(audioFailure);
