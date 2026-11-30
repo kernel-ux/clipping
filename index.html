@@ -446,9 +446,12 @@
           <div>
             <label class="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Transition Style</label>
             <select id="transitionStyleSelect" class="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 focus:border-yellow-400 focus:outline-none">
-              <option value="smart">Smart Mix (Glide / Zoom / Fade)</option>
+              <option value="smart">Smart Mix (Glide / Zoom / Rise / Whip / Fade)</option>
               <option value="glide">Glide Push</option>
               <option value="zoom">Focal Zoom</option>
+              <option value="slide-up">Snap Rise Up</option>
+              <option value="whip-pan">Whip Pan</option>
+              <option value="punch-pop">Comedy Punch Pop</option>
               <option value="fade">Silky Fade</option>
               <option value="cut">Hard Cut</option>
             </select>
@@ -470,6 +473,11 @@
             <label class="mb-1.5 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Caption Style</label>
             <select id="captionStyleSelect" class="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 focus:border-yellow-400 focus:outline-none">
               <option value="yellow-pill">Yellow Highlight Pill</option>
+              <option value="fire-pop">Fire Gradient Pill</option>
+              <option value="violet-badge">Royal Purple Pill</option>
+              <option value="mint-pill">Mint Emerald Pill</option>
+              <option value="neon-cyan">Electric Cyan Glow</option>
+              <option value="comic-pop">Comic Shadow Gold</option>
               <option value="clean-bold">Bold White Outline</option>
               <option value="minimal-box">Dark Glass Box</option>
               <option value="off">Captions Off</option>
@@ -479,7 +487,7 @@
             <div class="flex items-center justify-between gap-2">
               <span class="text-[11px] text-zinc-400">Vertical Caption Position (Y)</span>
               <div class="flex items-center gap-1.5">
-                <button id="reelsSafeCaptionBtn" type="button" class="rounded-md border border-yellow-400/40 bg-yellow-400/15 px-1.5 py-0.5 text-[10px] font-bold text-yellow-200 hover:bg-yellow-400/25" title="Move captions above Instagram Reels bottom UI (64% Y)">IG Safe (64%)</button>
+                <button id="reelsSafeCaptionBtn" type="button" class="rounded-md border border-yellow-400/40 bg-yellow-400/15 px-1.5 py-0.5 text-[10px] font-bold text-yellow-200 hover:bg-yellow-400/25" title="Move captions to lower-third Instagram Reels safe zone (76% Y)">IG Safe (76%)</button>
                 <span id="captionYValue" class="font-mono text-[11px] font-bold text-yellow-300">78%</span>
               </div>
             </div>
@@ -1815,17 +1823,30 @@
       return parts.join(' ').replace(/\s+/g, ' ').trim();
     }
 
+    const CTC_ORDINAL_WORDS = {
+      1: 'FIRST', 2: 'SECOND', 3: 'THIRD', 4: 'FOURTH', 5: 'FIFTH',
+      6: 'SIXTH', 7: 'SEVENTH', 8: 'EIGHTH', 9: 'NINTH', 10: 'TENTH',
+      11: 'ELEVENTH', 12: 'TWELFTH', 13: 'THIRTEENTH', 15: 'FIFTEENTH', 20: 'TWENTIETH', 100: 'HUNDREDTH'
+    };
+
     function expandWordForCtc(rawWord) {
       let s = String(rawWord || '').trim().replace(/[’`]/g, "'");
       if (!s) return '';
+      s = s.replace(/\bRs\.?\s*(?=\d)/gi, '₹').replace(/^(?:rs\.?|inr|₹)$/i, 'RUPEES');
       const hasPct = s.includes('%');
       const hasDollar = s.includes('$');
       const hasRupee = s.includes('₹');
       const hasEuro = s.includes('€');
       const hasPound = s.includes('£');
-      s = s.replace(/&/g, ' AND ').replace(/\+/g, ' PLUS ').replace(/(\d+)\s*:\s*(\d+)/g, '$1 $2');
+      s = s.replace(/&/g, ' AND ').replace(/\+/g, ' PLUS ')
+        .replace(/\b(\d+)\s*\/\s*(\d+)\b/g, '$1 $2')
+        .replace(/(\d+)\s*:\s*(\d+)/g, '$1 $2');
       s = s.replace(/[$₹€£%]/g, ' ');
-      s = s.replace(/(\d+(?:,\d{3})*(?:\.\d+)?)([kKmMbBxXpP]?)/g, (_, numRaw, suf) => {
+      s = s.replace(/\b(\d+)(?:st|nd|rd|th)\b/gi, (_, ord) => {
+        const val = parseInt(ord, 10);
+        return ` ${CTC_ORDINAL_WORDS[val] || numberIntToEnglishWords(val)} `;
+      });
+      s = s.replace(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*(crores?|lakhs?|cr|[kKmMbBxXpP])?\b/gi, (_, numRaw, suf) => {
         const cleanNum = numRaw.replace(/,/g, '');
         let spoken = '';
         if (cleanNum.includes('.')) {
@@ -1840,6 +1861,8 @@
         if (ls === 'k') spoken += ' THOUSAND';
         else if (ls === 'm') spoken += ' MILLION';
         else if (ls === 'b') spoken += ' BILLION';
+        else if (ls === 'cr' || ls.startsWith('crore')) spoken += ' CRORE';
+        else if (ls.startsWith('lakh')) spoken += ' LAKH';
         else if (ls === 'x') spoken += ' X';
         else if (ls === 'p') spoken += ' P';
         return ` ${spoken} `;
@@ -2780,7 +2803,11 @@
     const NUM_WORDS = {
       '0': 'zero', '1': 'one', '2': 'two', '3': 'three', '4': 'four', '5': 'five',
       '6': 'six', '7': 'seven', '8': 'eight', '9': 'nine', '10': 'ten',
-      '11': 'eleven', '12': 'twelve', '15': 'fifteen', '20': 'twenty', '30': 'thirty', '100': 'hundred'
+      '11': 'eleven', '12': 'twelve', '13': 'thirteen', '14': 'fourteen', '15': 'fifteen',
+      '16': 'sixteen', '17': 'seventeen', '18': 'eighteen', '19': 'nineteen',
+      '20': 'twenty', '30': 'thirty', '40': 'forty', '50': 'fifty',
+      '60': 'sixty', '70': 'seventy', '80': 'eighty', '90': 'ninety',
+      '100': 'hundred', '1000': 'thousand'
     };
 
     function normalizeToken(raw) {
@@ -4805,6 +4832,7 @@
 
       if (state.hasWhisperWords && state.rawWhisperWords.length) {
         alignScriptToWords(state.images, state.rawWhisperWords, dur);
+        state.rawWhisperWords = refineWordsPerSceneCues(state.images, state.rawWhisperWords);
         computeSceneBreathWindows(state.images, state.rawWhisperWords, state.voiceover?.pcm16k, dur);
         if (!state.captionsManuallyEdited) {
           state.captions = buildSceneAwareCaptionChunks(state.rawWhisperWords, state.images, 4);
@@ -5516,9 +5544,15 @@
       return refineWordsWith5msAcoustics(words, pcm, feat, { ctcMode: false });
     }
 
-    // Cross-check Whisper's spoken words against the pasted/scene script so misspellings (names, tech terms, slang,
-    // punctuation, capitals) are replaced accurately with the script's canonical spelling while keeping exact timing.
-    function correctWordsWithScriptSpelling(whisperWords, rawScriptText) {
+    // Cross-check Whisper's spoken words against the pasted/scene script so numbers, currencies, percentages,
+    // names, tech terms, punctuation & capitals match the scene script's canonical spelling while keeping exact timing.
+    const SPOKEN_NUM_HOMOPHONES = {
+      won: 'one', to: 'two', too: 'two', tree: 'three', for: 'four', fore: 'four',
+      fife: 'five', sex: 'six', sick: 'six', ate: 'eight', tin: 'ten', oh: 'zero',
+      bucks: 'dollars', buck: 'dollars', rupee: 'rupees', pct: 'percent', percent: 'percent'
+    };
+
+    function correctWordsWithScriptSpelling(whisperWords, rawScriptText, options = {}) {
       if (!Array.isArray(whisperWords) || !whisperWords.length) return whisperWords;
       const rawTokens = String(rawScriptText || '').replace(/\s+/g, ' ').trim().split(/\s+/).filter(Boolean);
       if (!rawTokens.length) return whisperWords;
@@ -5543,9 +5577,32 @@
           .replace(/([a-z0-9])\1+/g, '$1');
         return p.length > 2 ? p[0] + p.slice(1).replace(/[aeiou]/g, '') : p;
       };
+      const isRichNumericOrSymbol = (raw) => /[\d₹$€£%]|\b(?:rs\.?|inr)\b/i.test(String(raw || ''));
+      const expandToSpokenUnits = (raw) => {
+        if (!isRichNumericOrSymbol(raw)) {
+          const c = cleanKey(raw);
+          return c ? [{ clean: c, skel: phoneticSkeleton(c), fromNum: /^\d+$/.test(c) }] : [];
+        }
+        const spoken = (typeof expandWordForCtc === 'function' ? expandWordForCtc(raw) : '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').trim();
+        const parts = spoken ? spoken.split(/\s+/).filter(Boolean) : [];
+        if (!parts.length) {
+          const c = cleanKey(raw);
+          return c ? [{ clean: c, skel: phoneticSkeleton(c), fromNum: true }] : [];
+        }
+        return parts.map((p) => {
+          const c = NUM_WORDS[p] || p;
+          return { clean: c, skel: phoneticSkeleton(c), fromNum: true };
+        });
+      };
+
       const pairSim = (sObj, wObj) => {
         if (!sObj.clean || !wObj.clean) return 0;
         if (sObj.clean === wObj.clean) return 1;
+        if (sObj.fromNum || wObj.fromNum) {
+          const sAlt = SPOKEN_NUM_HOMOPHONES[sObj.clean] || sObj.clean;
+          const wAlt = SPOKEN_NUM_HOMOPHONES[wObj.clean] || wObj.clean;
+          if (sAlt === wAlt) return 0.88;
+        }
         const s1 = tokenSimilarity(sObj.clean, wObj.clean);
         const s2 = (sObj.skel && wObj.skel) ? tokenSimilarity(sObj.skel, wObj.skel) * 0.88 : 0;
         return Math.max(s1, s2);
@@ -5553,24 +5610,34 @@
 
       const S = rawTokens.map((raw) => {
         const clean = cleanKey(raw);
-        return { raw, clean, skel: phoneticSkeleton(clean) };
+        return { raw, clean, skel: phoneticSkeleton(clean), isNum: isRichNumericOrSymbol(raw) };
       });
       const W = whisperWords.map((w) => {
         const clean = cleanKey(w.text);
-        return { orig: w, clean, skel: phoneticSkeleton(clean) };
+        return { orig: w, clean, skel: phoneticSkeleton(clean), isNum: isRichNumericOrSymbol(w.text) };
       });
 
-      const M = S.length, N = W.length;
-      const dp = Array.from({ length: M + 1 }, () => new Float32Array(N + 1));
-      const bt = Array.from({ length: M + 1 }, () => new Uint8Array(N + 1));
-      const gapPen = -0.82;
-      for (let i = 1; i <= M; i++) { dp[i][0] = i * gapPen; bt[i][0] = 2; }
-      for (let j = 1; j <= N; j++) { dp[0][j] = j * gapPen; bt[0][j] = 3; }
+      const Sexp = [];
+      S.forEach((sObj, sIdx) => {
+        for (const u of expandToSpokenUnits(sObj.raw)) Sexp.push({ ...u, sIdx });
+      });
+      const Wexp = [];
+      W.forEach((wObj, wIdx) => {
+        for (const u of expandToSpokenUnits(wObj.orig.text)) Wexp.push({ ...u, wIdx });
+      });
+      if (!Sexp.length || !Wexp.length) return whisperWords;
 
-      for (let i = 1; i <= M; i++) {
-        for (let j = 1; j <= N; j++) {
-          const sim = pairSim(S[i - 1], W[j - 1]);
-          const posDiff = Math.abs(i / M - j / N);
+      const Me = Sexp.length, Ne = Wexp.length;
+      const dp = Array.from({ length: Me + 1 }, () => new Float32Array(Ne + 1));
+      const bt = Array.from({ length: Me + 1 }, () => new Uint8Array(Ne + 1));
+      const gapPen = -0.80;
+      for (let i = 1; i <= Me; i++) { dp[i][0] = i * gapPen; bt[i][0] = 2; }
+      for (let j = 1; j <= Ne; j++) { dp[0][j] = j * gapPen; bt[0][j] = 3; }
+
+      for (let i = 1; i <= Me; i++) {
+        for (let j = 1; j <= Ne; j++) {
+          const sim = pairSim(Sexp[i - 1], Wexp[j - 1]);
+          const posDiff = Math.abs(i / Me - j / Ne);
           const matchScore = (sim >= 0.48 ? sim * 3.0 - 0.14 * posDiff : -1.05);
           const diag = dp[i - 1][j - 1] + matchScore;
           const up = dp[i - 1][j] + gapPen;
@@ -5581,13 +5648,13 @@
         }
       }
 
-      const anchors = [];
-      let i = M, j = N;
+      const rawPairs = [];
+      let i = Me, j = Ne;
       while (i > 0 || j > 0) {
         const move = bt[i][j];
         if (move === 1 && i > 0 && j > 0) {
-          const sim = pairSim(S[i - 1], W[j - 1]);
-          if (sim >= 0.48) anchors.push({ sIdx: i - 1, wIdx: j - 1, sim });
+          const sim = pairSim(Sexp[i - 1], Wexp[j - 1]);
+          if (sim >= 0.48) rawPairs.push({ sIdx: Sexp[i - 1].sIdx, wIdx: Wexp[j - 1].wIdx, sim });
           i--; j--;
         } else if (move === 2 && i > 0) {
           i--;
@@ -5595,11 +5662,33 @@
           j--;
         }
       }
-      anchors.reverse();
+      rawPairs.reverse();
 
-      const minMatch = Math.max(2, Math.floor(Math.min(M, N) * 0.42));
+      // Collapse multi-sub-token alignments (e.g. "two" "hundred" "fifty" "rupees" -> "₹250") into monotonic script-word spans
+      const anchors = [];
+      let lastWEnd = -1;
+      let p = 0;
+      while (p < rawPairs.length) {
+        const curS = rawPairs[p].sIdx;
+        let minW = Infinity, maxW = -1;
+        while (p < rawPairs.length && rawPairs[p].sIdx === curS) {
+          if (rawPairs[p].wIdx > lastWEnd) {
+            if (rawPairs[p].wIdx < minW) minW = rawPairs[p].wIdx;
+            if (rawPairs[p].wIdx > maxW) maxW = rawPairs[p].wIdx;
+          }
+          p++;
+        }
+        if (maxW >= minW && minW > lastWEnd) {
+          anchors.push({ sIdx: curS, wStart: minW, wEnd: maxW });
+          lastWEnd = maxW;
+        }
+      }
+
+      const minRatio = typeof options.minRatio === 'number' ? options.minRatio : 0.40;
+      const minMatch = Math.max(2, Math.floor(Math.min(S.length, W.length) * minRatio));
       if (anchors.length < minMatch) return whisperWords;
 
+      const trailingUnitWords = new Set(['rupees', 'rupee', 'dollars', 'dollar', 'bucks', 'buck', 'percent', 'euros', 'pounds', 'crore', 'crores', 'lakh', 'lakhs']);
       const out = [];
       const emitBetween = (sStart, sEnd, wStart, wEnd, prevAnc = null) => {
         let sCount = sEnd - sStart;
@@ -5607,13 +5696,20 @@
         let wCount = wEnd - wLocStart;
         if (wCount <= 0) return;
 
-        // Absorb split trailing fragment(s) into previous anchor (e.g. Whisper "insta" + "gram" -> script "Instagram")
+        // Absorb split trailing fragments OR trailing spoken unit words ("rupees", "percent", "dollars") into numeric anchor
         if (sCount === 0 && prevAnc && out.length) {
+          const prevRaw = S[prevAnc.sIdx].raw;
           const prevScriptClean = S[prevAnc.sIdx].clean;
-          const prevWClean = W[prevAnc.wIdx].clean;
-          let combined = prevWClean;
+          let combined = W[prevAnc.wStart].clean;
           while (wLocStart < wEnd) {
-            const nextComb = combined + W[wLocStart].clean;
+            const wCurClean = W[wLocStart].clean;
+            if (isRichNumericOrSymbol(prevRaw) && trailingUnitWords.has(wCurClean)) {
+              out[out.length - 1].end = whisperWords[wLocStart].end;
+              wLocStart++;
+              wCount--;
+              continue;
+            }
+            const nextComb = combined + wCurClean;
             if (tokenSimilarity(prevScriptClean, nextComb) > tokenSimilarity(prevScriptClean, combined)) {
               out[out.length - 1].end = whisperWords[wLocStart].end;
               combined = nextComb;
@@ -5626,21 +5722,28 @@
           if (wCount <= 0) return;
         }
 
-        if (sCount <= 0 || sCount > 4 || wCount > 4) {
+        if (sCount <= 0 || sCount > 6 || wCount > 8) {
           for (let wk = wLocStart; wk < wEnd; wk++) out.push({ ...whisperWords[wk] });
           return;
         }
-        // Equal-length short span cleanly bracketed by aligned anchors -> replace with canonical script spelling
+        // Equal-length bracketed span -> canonical script spelling
         if (sCount === wCount) {
           for (let k = 0; k < wCount; k++) {
             out.push({ ...whisperWords[wLocStart + k], text: S[sStart + k].raw });
           }
           return;
         }
-        // Whisper split one script word into 2-3 chunks (e.g. "20 26" -> "2026")
+        // Multiple Whisper tokens correspond to ONE script token (e.g. "20 26" -> "2026", "one fifty" -> "150", "Rs. 500" / "₹500")
         if (sCount === 1 && wCount >= 2) {
+          const scriptExpJoined = expandToSpokenUnits(S[sStart].raw).map((u) => u.clean).join('');
+          const wSpokenJoined = W.slice(wLocStart, wEnd).map((x) => SPOKEN_NUM_HOMOPHONES[x.clean] || x.clean).join('');
           const joinedClean = W.slice(wLocStart, wEnd).map((x) => x.clean).join('');
-          if (tokenSimilarity(S[sStart].clean, joinedClean) >= 0.45 || Math.abs(S[sStart].clean.length - joinedClean.length) <= 4) {
+          if (
+            S[sStart].isNum ||
+            tokenSimilarity(S[sStart].clean, joinedClean) >= 0.45 ||
+            tokenSimilarity(scriptExpJoined, wSpokenJoined) >= 0.48 ||
+            Math.abs(S[sStart].clean.length - joinedClean.length) <= 4
+          ) {
             out.push({
               text: S[sStart].raw,
               start: whisperWords[wLocStart].start,
@@ -5648,6 +5751,20 @@
             });
             return;
           }
+        }
+        // Multiple script words merged or realized differently across a bracketed numeric span
+        if (S.slice(sStart, sEnd).some((x) => x.isNum) && wCount <= 7 && sCount <= 4) {
+          const scriptWeights = S.slice(sStart, sEnd).map((x) => Math.max(1, expandToSpokenUnits(x.raw).length * 3, x.clean.length));
+          const tot = scriptWeights.reduce((a, b) => a + b, 0);
+          let cur = whisperWords[wLocStart].start;
+          const totalEnd = whisperWords[wEnd - 1].end;
+          const span = Math.max(0.06 * sCount, totalEnd - cur);
+          for (let k = 0; k < sCount; k++) {
+            const nxt = k === sCount - 1 ? totalEnd : Number((cur + span * (scriptWeights[k] / tot)).toFixed(3));
+            out.push({ text: S[sStart + k].raw, start: cur, end: Math.max(cur + 0.03, nxt) });
+            cur = nxt;
+          }
+          return;
         }
         // Whisper merged multiple script words into one token -> split timestamp proportionally
         if (wCount === 1 && sCount >= 2) {
@@ -5668,13 +5785,18 @@
 
       let sCur = 0, wCur = 0, prevAnc = null;
       for (const anc of anchors) {
-        emitBetween(sCur, anc.sIdx, wCur, anc.wIdx, prevAnc);
-        out.push({ ...whisperWords[anc.wIdx], text: S[anc.sIdx].raw });
+        emitBetween(sCur, anc.sIdx, wCur, anc.wStart, prevAnc);
+        out.push({
+          ...whisperWords[anc.wStart],
+          text: S[anc.sIdx].raw,
+          start: whisperWords[anc.wStart].start,
+          end: whisperWords[anc.wEnd].end,
+        });
         prevAnc = anc;
         sCur = anc.sIdx + 1;
-        wCur = anc.wIdx + 1;
+        wCur = anc.wEnd + 1;
       }
-      emitBetween(sCur, M, wCur, N, prevAnc);
+      emitBetween(sCur, S.length, wCur, whisperWords.length, prevAnc);
 
       for (let k = 1; k < out.length; k++) {
         if (out[k].start < out[k - 1].end) {
@@ -5685,6 +5807,40 @@
         }
       }
       return out.length ? out : whisperWords;
+    }
+
+    // Per-scene local spelling & number check: cross-checks each locked scene's words directly against its own scriptCue
+    function refineWordsPerSceneCues(images, whisperWords) {
+      if (!Array.isArray(images) || !images.length || !Array.isArray(whisperWords) || !whisperWords.length) {
+        return whisperWords;
+      }
+      const n = images.length;
+      const sceneRanges = [];
+      for (let s = 0; s < n; s++) {
+        const wStart = s === 0
+          ? 0
+          : (typeof images[s].lockedWordIdx === 'number' && images[s].lockedWordIdx > 0
+            ? images[s].lockedWordIdx
+            : whisperWords.findIndex((w) => (w.start + w.end) * 0.5 >= images[s].start));
+        sceneRanges.push(wStart === -1 ? whisperWords.length : wStart);
+      }
+
+      const rebuilt = [];
+      for (let s = 0; s < n; s++) {
+        const lo = sceneRanges[s];
+        const hi = s + 1 < n ? Math.max(lo, sceneRanges[s + 1]) : whisperWords.length;
+        const slice = whisperWords.slice(lo, hi);
+        if (typeof images[s].lockedWordIdx === 'number' && s > 0) {
+          images[s].lockedWordIdx = rebuilt.length;
+        }
+        const cue = !images[s].autoCue && images[s].cueSource !== 'whisper' ? (images[s].scriptCue || '').trim() : '';
+        if (slice.length && cue) {
+          rebuilt.push(...correctWordsWithScriptSpelling(slice, cue, { minRatio: 0.45 }));
+        } else {
+          rebuilt.push(...slice);
+        }
+      }
+      return rebuilt.length ? rebuilt : whisperWords;
     }
 
     async function runTranscribeAndSync() {
@@ -5760,6 +5916,8 @@
 
         if (state.images.length) {
           alignScriptToWords(state.images, words, state.voiceover.duration);
+          words = refineWordsPerSceneCues(state.images, words);
+          state.rawWhisperWords = words;
           computeSceneBreathWindows(state.images, words, state.voiceover.pcm16k, state.voiceover.duration);
         }
         state.captions = buildSceneAwareCaptionChunks(words, state.images, 4);
@@ -5817,7 +5975,7 @@
 
     function resolveTransitionType(sceneIdx) {
       if (state.transitionStyle === 'smart') {
-        const cycle = ['glide', 'zoom', 'fade'];
+        const cycle = ['glide', 'zoom', 'slide-up', 'whip-pan', 'fade'];
         return cycle[Math.abs(sceneIdx) % cycle.length];
       }
       return state.transitionStyle || 'glide';
@@ -5867,6 +6025,14 @@
     const MARK_INK = [9, 9, 11];
     const MARK_SOFT = [244, 244, 245];
     const MARK_GOLD = [250, 204, 21];
+    const MARK_CYAN = [34, 211, 238];
+    const MARK_CREAM = [254, 240, 138];
+    const PILL_STYLE_PALETTES = {
+      'yellow-pill': { top: '#fde047', bottom: '#facc15', textIdle: MARK_WHITE, textActive: MARK_INK, shadow: 'rgba(0, 0, 0, 0.34)', keepActiveStroke: false },
+      'fire-pop': { top: '#fb923c', bottom: '#ef4444', textIdle: MARK_WHITE, textActive: MARK_WHITE, shadow: 'rgba(239, 68, 68, 0.42)', keepActiveStroke: true },
+      'violet-badge': { top: '#c084fc', bottom: '#7c3aed', textIdle: MARK_WHITE, textActive: MARK_WHITE, shadow: 'rgba(124, 58, 237, 0.42)', keepActiveStroke: true },
+      'mint-pill': { top: '#34d399', bottom: '#10b981', textIdle: MARK_WHITE, textActive: MARK_INK, shadow: 'rgba(16, 185, 129, 0.36)', keepActiveStroke: false },
+    };
     const captionLayoutWeak = new WeakMap();
     let captionFontVersion = 0;
     let captionScratchCanvas = null;
@@ -6097,8 +6263,9 @@
         return 0;
       };
 
-      // Yellow pill: 100% solid opaque gliding highlight (zero translucent/see-through blending)
-      if (style === 'yellow-pill') {
+      // Gliding solid highlight pill styles (100% opaque fill, zero translucent bleed)
+      const pillPal = PILL_STYLE_PALETTES[style];
+      if (pillPal) {
         const padX = Math.round(fontSize * 0.23);
         const padY = Math.round(fontSize * 0.19);
         const radius = Math.round(fontSize * 0.24);
@@ -6129,12 +6296,12 @@
           if (!r || r.w <= 2 || r.h <= 2) return;
           dCtx.save();
           dCtx.globalAlpha = 1;
-          dCtx.shadowColor = 'rgba(0, 0, 0, 0.34)';
+          dCtx.shadowColor = pillPal.shadow;
           dCtx.shadowBlur = Math.max(4, Math.round(fontSize * 0.20));
           dCtx.shadowOffsetY = Math.max(1, Math.round(fontSize * 0.06));
           const grad = dCtx.createLinearGradient(r.x, r.y, r.x, r.y + r.h);
-          grad.addColorStop(0, '#fde047');
-          grad.addColorStop(1, '#facc15');
+          grad.addColorStop(0, pillPal.top);
+          grad.addColorStop(1, pillPal.bottom);
           dCtx.fillStyle = grad;
           drawRoundedRect(dCtx, r.x, r.y, r.w, r.h, Math.min(radius, r.w * 0.45, r.h * 0.48));
           dCtx.fill();
@@ -6191,15 +6358,38 @@
             dCtx.translate(-wordCX, -lineCY);
           }
 
-          if (style === 'yellow-pill') {
-            const strokeA = 0.94 * (1 - smoothstep01(0.10, 0.40, kRaw));
+          if (pillPal) {
+            const strokeA = pillPal.keepActiveStroke ? 0.92 : (0.94 * (1 - smoothstep01(0.10, 0.40, kRaw)));
             if (strokeA > 0.02) {
               dCtx.lineWidth = Math.max(4, Math.round(fontSize * 0.16));
               dCtx.lineJoin = 'round';
               dCtx.strokeStyle = `rgba(0, 0, 0, ${strokeA.toFixed(3)})`;
               dCtx.strokeText(item.text, x, baseY);
             }
-            dCtx.fillStyle = mixRgb(MARK_WHITE, MARK_INK, colorK);
+            dCtx.fillStyle = mixRgb(pillPal.textIdle, pillPal.textActive, colorK);
+            dCtx.fillText(item.text, x, baseY);
+          } else if (style === 'neon-cyan') {
+            dCtx.lineWidth = Math.max(5, Math.round(fontSize * 0.18));
+            dCtx.lineJoin = 'round';
+            dCtx.strokeStyle = 'rgba(0, 0, 0, 0.96)';
+            dCtx.strokeText(item.text, x, baseY);
+            if (colorK > 0.08) {
+              dCtx.shadowColor = `rgba(34, 211, 238, ${(0.75 * colorK).toFixed(2)})`;
+              dCtx.shadowBlur = Math.round(fontSize * 0.30 * colorK);
+            }
+            dCtx.fillStyle = mixRgb(MARK_WHITE, MARK_CYAN, colorK);
+            dCtx.fillText(item.text, x, baseY);
+          } else if (style === 'comic-pop') {
+            dCtx.save();
+            dCtx.lineWidth = Math.max(5, Math.round(fontSize * 0.20));
+            dCtx.lineJoin = 'round';
+            dCtx.strokeStyle = '#09090b';
+            dCtx.fillStyle = '#09090b';
+            const drop = Math.max(4, Math.round(fontSize * 0.09));
+            dCtx.fillText(item.text, x, baseY + drop);
+            dCtx.strokeText(item.text, x, baseY);
+            dCtx.restore();
+            dCtx.fillStyle = mixRgb(MARK_CREAM, MARK_GOLD, colorK);
             dCtx.fillText(item.text, x, baseY);
           } else if (style === 'clean-bold') {
             dCtx.lineWidth = Math.max(5, Math.round(fontSize * 0.18));
@@ -6334,6 +6524,19 @@
         } else if (tType === 'zoom') {
           drawSceneLayer(ctx, imA, bmpA, w, h, progA, 1 - ease, 0, 0, 1 + 0.08 * ease);
           drawSceneLayer(ctx, imB, bmpB, w, h, progB, ease, 0, 0, 0.94 + 0.06 * ease);
+        } else if (tType === 'slide-up') {
+          const lift = h * 0.12;
+          drawSceneLayer(ctx, imA, bmpA, w, h, progA, 1 - ease * 0.9, 0, -lift * ease, 1 + 0.02 * ease);
+          drawSceneLayer(ctx, imB, bmpB, w, h, progB, ease, 0, lift * (1 - ease), 1.04 - 0.04 * ease);
+        } else if (tType === 'whip-pan') {
+          const dir = (transB % 2 === 0) ? 1 : -1;
+          const pan = w * 0.24 * dir;
+          drawSceneLayer(ctx, imA, bmpA, w, h, progA, 1 - ease, -pan * ease, 0, 1.0 + 0.05 * Math.sin(ease * Math.PI));
+          drawSceneLayer(ctx, imB, bmpB, w, h, progB, ease, pan * (1 - ease), 0, 1.04 - 0.04 * ease);
+        } else if (tType === 'punch-pop') {
+          drawSceneLayer(ctx, imA, bmpA, w, h, progA, 1 - ease, 0, 0, 1 - 0.05 * ease);
+          const pop = 1.12 - 0.12 * easeOutBackSubtle(transP);
+          drawSceneLayer(ctx, imB, bmpB, w, h, progB, ease, 0, 0, pop);
         } else {
           drawSceneLayer(ctx, imA, bmpA, w, h, progA, 1, 0, 0, 1);
           drawSceneLayer(ctx, imB, bmpB, w, h, progB, ease, 0, 0, 1);
@@ -8308,12 +8511,12 @@
     const reelsSafeBtn = document.getElementById('reelsSafeCaptionBtn');
     if (reelsSafeBtn) {
       reelsSafeBtn.addEventListener('click', () => {
-        state.captionYPercent = 64;
-        el.captionYSlider.value = '64';
-        el.captionYValue.textContent = '64%';
+        state.captionYPercent = 76;
+        el.captionYSlider.value = '76';
+        el.captionYValue.textContent = '76%';
         renderPreviewFrame(state.currentTime);
         scheduleSaveProject();
-        showToast('Captions moved to Instagram Reels safe zone (64%)!', 'success');
+        showToast('Captions placed in lower-third Reels safe zone (76%)!', 'success');
       });
     }
 
