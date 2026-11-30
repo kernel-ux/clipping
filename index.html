@@ -1639,11 +1639,11 @@
       }
       if (first === -1) return { start: startSec, end: endSec, active: false };
 
-      // Walk back slightly (up to 15ms) to include quiet fricative/plosive attack ramp
-      while (first > f0 && (rms[first - 1] >= thr * 0.45 || hiRms[first - 1] >= hiThr * 0.85)) {
+      // Walk back slightly (up to 18ms) to include quiet fricative/plosive attack ramp
+      while (first > f0 && (rms[first - 1] >= thr * 0.42 || hiRms[first - 1] >= hiThr * 0.80)) {
         first--;
       }
-      const s = Math.max(startSec, first * stepSec - 0.008);
+      const s = Math.max(startSec, first * stepSec - 0.012);
       const e = Math.min(endSec, (last + 1) * stepSec + 0.012);
       if (e - s < 0.03) return { start: startSec, end: endSec, active: false };
       return { start: s, end: e, active: true };
@@ -2056,20 +2056,22 @@
           const gapBefore = prev ? w.start - prev.end : 1.0;
 
           if (gapBefore >= 0.045) {
-            // Post-pause or first word: trim leading silence / find crisp speech start
-            const winLo = prev ? Math.max(prev.end + 0.015, w.start - 0.08) : Math.max(0, w.start - 0.08);
+            // Post-pause or first word: trim leading silence / capture quiet initial consonant onset (-12ms attack bias)
+            const winLo = prev ? Math.max(prev.end + 0.012, w.start - 0.09) : Math.max(0, w.start - 0.09);
             const winHi = Math.min(w.end + 0.04, w.start + 0.06);
             const sb = findSpeechBounds5ms(feat, winLo, winHi);
             if (sb.active && sb.start < w.end - 0.02) {
-              w.start = Number(sb.start.toFixed(3));
+              const biased = Math.max(prev ? prev.end + 0.012 : 0, sb.start - 0.010);
+              w.start = Number(biased.toFixed(3));
             }
           } else if (prev) {
-            // Connected speech after CTC: refine onset in [-38ms, +22ms] without crushing prev word
-            const lo = Math.max(prev.start + 0.04, w.start - 0.038);
-            const hi = Math.min((next ? next.start : w.end) - 0.03, w.start + 0.022);
+            // Connected speech after CTC: snap to 5ms onset and subtract 12ms attack-ramp lag
+            const lo = Math.max(prev.start + 0.038, w.start - 0.044);
+            const hi = Math.min((next ? next.start : w.end) - 0.03, w.start + 0.018);
             const snapped = findBestOnsetInRange(w.start, lo, hi, false);
-            if (snapped !== null && snapped > prev.start + 0.04) {
-              w.start = Number(snapped.toFixed(3));
+            if (snapped !== null && snapped > prev.start + 0.038) {
+              const adj = Math.max(prev.start + 0.038, snapped - 0.012);
+              w.start = Number(adj.toFixed(3));
               if (prev.end > w.start) prev.end = w.start;
             }
           }
@@ -6147,8 +6149,8 @@
 
     // ---- Kinetic Subtitle Marker Engine ---------------------------------------
     // Pure function of time t so live preview, scrubbing, and 30fps/60fps exports match 1:1.
-    const CAPTION_MARKER_LEAD = 0.034;   // 34ms anticipation so the pill reaches ~75% arrival AT word onset
-    const CAPTION_MARKER_GLIDE = 0.090;  // silky 90ms real-time glide (automatically clamped on fast words)
+    const CAPTION_MARKER_LEAD = 0.072;   // 72ms perceptual lead so the pill reaches ~99% arrival RIGHT AT word onset
+    const CAPTION_MARKER_GLIDE = 0.078;  // silky 78ms cubic glide (fast words smoothly clamp without lag)
     const CAPTION_LATIN_PROBE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
     const MARK_WHITE = [255, 255, 255];
     const MARK_INK = [9, 9, 11];
@@ -6219,18 +6221,18 @@
       const moveStart = new Float64Array(W);
       const moveEnd = new Float64Array(W);
 
-      moveStart[0] = words[0].start - Math.min(CAPTION_MARKER_LEAD * spd, 0.045);
+      moveStart[0] = words[0].start - Math.min(CAPTION_MARKER_LEAD * spd, 0.085);
       moveEnd[0] = moveStart[0];
 
       for (let i = 1; i < W; i++) {
         const slot = Math.max(0.015, words[i].start - words[i - 1].start);
-        const lead = Math.min(CAPTION_MARKER_LEAD * spd, slot * 0.42);
+        const lead = Math.min(CAPTION_MARKER_LEAD * spd, slot * 0.56);
         moveStart[i] = Math.max(moveStart[i - 1] + 0.016, words[i].start - lead);
       }
       for (let i = 1; i < W; i++) {
         const nextStart = i + 1 < W
           ? moveStart[i + 1]
-          : Math.max(moveStart[i] + 0.12, words[i].end + 0.05);
+          : Math.max(moveStart[i] + 0.09, words[i].end + 0.04);
         const maxDur = Math.max(0.004, (nextStart - moveStart[i]) * 0.88);
         const glideDur = Math.min(CAPTION_MARKER_GLIDE * spd, maxDur);
         moveEnd[i] = moveStart[i] + glideDur;
@@ -6247,7 +6249,8 @@
         const span = Math.max(0.004, moveEnd[activeWordIdx] - moveStart[activeWordIdx]);
         rawP = Math.max(0, Math.min(1, (t - moveStart[activeWordIdx]) / span));
       }
-      const glide = activeWordIdx === 0 ? 1 : easeOutQuart(rawP);
+      // Smooth cubic glide arrives cleanly on the spoken beat without initial frame-1 jerk
+      const glide = activeWordIdx === 0 ? 1 : easeOutCubic(rawP);
       return { activeWordIdx, glide, rawP, firstMoveStart: moveStart[0] };
     }
 
@@ -6310,13 +6313,26 @@
 
     function renderCaptionOnCanvas(ctx, t, w, h) {
       if (state.captionStyle === 'off' || !state.captions.length) return;
+      const spd = state.playbackSpeed || 1.0;
+      const chunkPreRoll = (idx) => {
+        const c = state.captions[idx];
+        const prev = idx > 0 ? state.captions[idx - 1] : null;
+        const gap = prev ? Math.max(0, c.start - prev.end) : 0.45;
+        return gap > 0.08
+          ? Math.min(0.115 * spd, gap * 0.65)
+          : Math.min(0.032 * spd, Math.max(0.012, gap * 0.55));
+      };
+
       let activeCap = null;
       let activeCapIdx = -1;
+      let activePreRoll = 0.095;
       for (let i = state.captions.length - 1; i >= 0; i--) {
         const c = state.captions[i];
-        if (t >= c.start - 0.036 && t <= c.end + 0.065) {
+        const pre = chunkPreRoll(i);
+        if (t >= c.start - pre && t <= c.end + 0.060) {
           activeCap = c;
           activeCapIdx = i;
+          activePreRoll = pre;
           break;
         }
       }
@@ -6324,21 +6340,20 @@
 
       const words = activeCap.words;
       const style = state.captionStyle;
-      const spd = state.playbackSpeed || 1.0;
 
-      const { activeWordIdx, glide, firstMoveStart } = computeCaptionMarkerFrame(words, t, spd);
+      const { activeWordIdx, glide, rawP, firstMoveStart } = computeCaptionMarkerFrame(words, t, spd);
 
-      // Subtle crisp entrance pop (Word 0 pill starts 100% locked!) + smooth pause-tail fade
-      const popInStart = Math.min(activeCap.start - 0.034, firstMoveStart);
-      const popDur = 0.052 * spd;
+      // Appear right BEFORE Word 0 onset so block & Word 0 pill are already crisp and 100% locked when voice hits
+      const popInStart = Math.min(activeCap.start - activePreRoll, firstMoveStart);
+      const popDur = Math.max(0.024, Math.min(0.082 * spd, Math.max(0.024, activeCap.start - popInStart) * 0.92));
       const inP = Math.max(0, Math.min(1, (t - popInStart) / popDur));
-      const blockScale = 0.94 + 0.06 * easeOutBackSubtle(inP);
+      const blockScale = 0.965 + 0.035 * easeOutCubic(inP);
       let blockAlpha = easeOutCubic(inP);
 
       const nextCap = activeCapIdx + 1 < state.captions.length ? state.captions[activeCapIdx + 1] : null;
       const hasPauseAfter = !nextCap || (nextCap.start - activeCap.end > 0.14);
       if (hasPauseAfter && t > activeCap.end) {
-        blockAlpha *= Math.max(0, 1 - (t - activeCap.end) / 0.065);
+        blockAlpha *= Math.max(0, 1 - (t - activeCap.end) / 0.060);
       }
       if (blockAlpha <= 0.01) return;
 
@@ -6379,13 +6394,15 @@
       const curRef = layout.byIdx[activeWordIdx];
       const prevRef = activeWordIdx > 0 ? layout.byIdx[activeWordIdx - 1] : null;
       const isLineWrap = !!(prevRef && curRef && prevRef.li !== curRef.li);
-      const wrapToCur = isLineWrap && glide >= 0.44;
+      const wrapSplit = 0.34;
+      const wrapToCur = isLineWrap && rawP >= wrapSplit;
 
       // Exact coverage factor shared by pill + text ink/outline so text never halos on a see-through pill
       const wordLiftFor = (idx) => {
         if (isLineWrap) {
-          if (wrapToCur) return idx === activeWordIdx ? 1 : 0;
-          return idx === activeWordIdx - 1 ? 1 : 0;
+          if (idx === activeWordIdx) return wrapToCur ? easeOutCubic(Math.min(1, (rawP - wrapSplit) / (1 - wrapSplit))) : 0;
+          if (idx === activeWordIdx - 1) return wrapToCur ? 0 : (1 - smoothstep01(0, wrapSplit, rawP));
+          return 0;
         }
         if (idx === activeWordIdx) return glide;
         if (idx === activeWordIdx - 1) return 1 - glide;
@@ -6406,7 +6423,7 @@
           const xWord = Math.round(x0 + ref.item.dx);
           const lineCY = Math.round(startY + ref.li * lineHeight);
           const kLift = wordLiftFor(idx);
-          const sc = 1 + 0.042 * kLift;
+          const sc = 1 + 0.036 * kLift;
           const baseW = ref.item.inkWidth + padX * 2;
           const baseH = inkH + padY * 2;
           const cx = xWord + ref.item.inkLeft + ref.item.inkWidth * 0.5;
@@ -6448,9 +6465,18 @@
               h: prev.h + (cur.h - prev.h) * glide,
             });
           } else if (prev && !wrapToCur) {
-            fillPill(prev);
+            const shrinkK = Math.max(0.25, 1 - 0.72 * smoothstep01(0, wrapSplit, rawP));
+            const cx = prev.x + prev.w * 0.5;
+            const cy = prev.y + prev.h * 0.5;
+            fillPill({
+              x: cx - (prev.w * shrinkK) * 0.5,
+              y: cy - (prev.h * shrinkK) * 0.5,
+              w: prev.w * shrinkK,
+              h: prev.h * shrinkK,
+            });
           } else {
-            const popS = isLineWrap ? (0.94 + 0.06 * easeOutCubic(Math.min(1, (glide - 0.44) / 0.56))) : 1;
+            const bloomP = isLineWrap ? Math.max(0, Math.min(1, (rawP - wrapSplit) / (1 - wrapSplit))) : 1;
+            const popS = isLineWrap ? (0.76 + 0.24 * easeOutCubic(bloomP)) : 1;
             if (Math.abs(popS - 1) > 0.002) {
               const cx = cur.x + cur.w * 0.5;
               const cy = cur.y + cur.h * 0.5;
@@ -6475,8 +6501,8 @@
 
         for (const item of line.items) {
           const kRaw = wordLiftFor(item.idx);
-          const colorK = smoothstep01(0.22, 0.54, kRaw);
-          const wordScale = 1 + 0.042 * kRaw;
+          const colorK = smoothstep01(0.14, 0.48, kRaw);
+          const wordScale = 1 + 0.036 * kRaw;
           const x = Math.round(x0 + item.dx);
           const wordCX = x + item.inkLeft + item.inkWidth * 0.5;
 
