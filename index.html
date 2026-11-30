@@ -5193,6 +5193,43 @@
       }
     }
 
+    function repairBrokenWhisperChunks(rawChunks, fallbackText, chStart, chEnd, speechSegments) {
+      const segsInChunk = (speechSegments || [])
+        .map((seg) => ({ start: Math.max(chStart, seg.start), end: Math.min(chEnd, seg.end) }))
+        .filter((seg) => seg.end - seg.start >= 0.08);
+      const chunkSpeechDur = segsInChunk.reduce((acc, g) => acc + (g.end - g.start), 0);
+      const valid = rawChunks.filter((c) => typeof c.timestamp[0] === 'number' && Number.isFinite(c.timestamp[0]));
+
+      let spanOk = false;
+      if (valid.length) {
+        const firstS = valid[0].timestamp[0];
+        const lastRaw = valid[valid.length - 1];
+        const lastE = typeof lastRaw.timestamp[1] === 'number' && Number.isFinite(lastRaw.timestamp[1]) ? lastRaw.timestamp[1] : firstS;
+        const firstSegStart = segsInChunk.length ? segsInChunk[0].start : chStart;
+        const lastSegEnd = segsInChunk.length ? segsInChunk[segsInChunk.length - 1].end : chEnd;
+        const coveredSpan = lastE - firstS;
+        const minNeeded = Math.max(1.0, chunkSpeechDur * 0.38);
+        const startMissing = firstS - firstSegStart > Math.max(3.5, (chEnd - chStart) * 0.35);
+        const endMissing = lastSegEnd - lastE > Math.max(3.5, (chEnd - chStart) * 0.35);
+        // Check if multi-word items already carry individual spans cleanly vs collapsed [0, 0]
+        const nonZeroCount = rawChunks.filter((c) => {
+          const s = c.timestamp[0], e = c.timestamp[1];
+          return typeof s === 'number' && typeof e === 'number' && e > s + 0.01;
+        }).length;
+        const collapsedZero = rawChunks.length >= 4 && nonZeroCount <= Math.floor(rawChunks.length * 0.25);
+        spanOk = (coveredSpan >= minNeeded || chunkSpeechDur < 1.5) && !startMissing && !endMissing && !collapsedZero;
+      }
+
+      if (spanOk || chunkSpeechDur < 0.25) return rawChunks;
+
+      const textWords = String(fallbackText || rawChunks.map((c) => c.text || '').join(' ')).trim().split(/\s+/).filter(Boolean);
+      if (!textWords.length) return rawChunks;
+      const spanS = segsInChunk.length ? segsInChunk[0].start : chStart;
+      const spanE = segsInChunk.length ? segsInChunk[segsInChunk.length - 1].end : chEnd;
+      const recovered = distributeWordsAcrossActiveSpeech(textWords, spanS, spanE, segsInChunk);
+      return recovered.map((w) => ({ text: w.text, timestamp: [w.start, w.end] }));
+    }
+
     async function runWhisperInference(pcm, duration, onProgress) {
       const audioChunks = splitPcmIntoPauseSafeChunks(pcm, 16000);
       const mergedChunks = [];
@@ -5210,17 +5247,20 @@
         });
 
         if (res?.wordLevel === false) allWordLevel = false;
-        if (res?.text) mergedTexts.push(String(res.text).trim());
+        const resText = res?.text ? String(res.text).trim() : '';
+        if (resText) mergedTexts.push(resText);
         const raw = Array.isArray(res?.chunks) ? res.chunks : [];
         const chunkEnd = ch.offsetSec + ch.duration;
+        const localChunks = [];
         for (const item of raw) {
           const ts = Array.isArray(item.timestamp) ? item.timestamp : [null, null];
           const sRaw = typeof ts[0] === 'number' && Number.isFinite(ts[0]) ? ch.offsetSec + ts[0] : null;
           const eRaw = typeof ts[1] === 'number' && Number.isFinite(ts[1]) ? ch.offsetSec + ts[1] : null;
           const s = sRaw !== null ? Math.max(ch.offsetSec, Math.min(chunkEnd, sRaw)) : null;
           const e = eRaw !== null ? Math.max(ch.offsetSec, Math.min(chunkEnd, eRaw)) : null;
-          mergedChunks.push({ text: item.text, timestamp: [s, e] });
+          localChunks.push({ text: item.text, timestamp: [s, e] });
         }
+        mergedChunks.push(...repairBrokenWhisperChunks(localChunks, resText, ch.offsetSec, chunkEnd, state.speechSegments));
       }
 
       return { text: mergedTexts.join(' ').trim(), chunks: mergedChunks, wordLevel: allWordLevel };
@@ -5514,10 +5554,14 @@
 
       const fullText = String(result?.text || '').trim();
       const maxEnd = extracted.length ? extracted[extracted.length - 1].end : 0;
+      const minStart = extracted.length ? extracted[0].start : duration;
+      const firstSpeechStart = state.speechSegments.length ? state.speechSegments[0].start : 0;
       const lastSpeechEnd = state.speechSegments.length
         ? state.speechSegments[state.speechSegments.length - 1].end
         : duration;
-      const collapsed = extracted.length > 3 && (maxEnd < Math.max(1.0, lastSpeechEnd * 0.65));
+      const speechSpan = Math.max(1, lastSpeechEnd - firstSpeechStart);
+      const missingStart = extracted.length > 0 && (minStart - firstSpeechStart) > Math.max(3.5, speechSpan * 0.25);
+      const collapsed = extracted.length > 3 && ((maxEnd < Math.max(1.0, lastSpeechEnd * 0.65)) || missingStart);
 
       if ((!extracted.length || collapsed) && fullText) {
         const words = fullText.split(/\s+/).filter(Boolean);
@@ -5809,20 +5853,104 @@
       return out.length ? out : whisperWords;
     }
 
+    // Recover captions if Whisper completely dropped an entire half/chunk of active speech while canonicalScript is available
+    function ensureFullSpeechCaptionCoverage(words, canonicalScript, speechSegments, duration) {
+      const scriptTokens = String(canonicalScript || '').replace(/\s+/g, ' ').trim().split(/\s+/).filter(Boolean);
+      if (!scriptTokens.length) return words;
+      const segs = (speechSegments && speechSegments.length) ? speechSegments : [{ start: 0, end: duration }];
+      const totalSpeech = segs.reduce((acc, g) => acc + Math.max(0, g.end - g.start), 0);
+      if (totalSpeech < 1.0) return words;
+
+      if (!words || !words.length) {
+        return distributeWordsAcrossActiveSpeech(scriptTokens, segs[0].start, segs[segs.length - 1].end, segs);
+      }
+
+      // Compute which speech segments lack any Whisper words (hole >= 1.8s of active speech)
+      const uncoveredSegs = [];
+      let uncoveredDur = 0;
+      for (const seg of segs) {
+        const segDur = seg.end - seg.start;
+        if (segDur < 0.25) continue;
+        const hasAny = words.some((w) => w.end > seg.start + 0.10 && w.start < seg.end - 0.10);
+        if (!hasAny) {
+          uncoveredSegs.push(seg);
+          uncoveredDur += segDur;
+        }
+      }
+      if (uncoveredDur < 2.2) return words;
+
+      // Also check contiguous missing spans (e.g., first half missing: words[0].start >> segs[0].start)
+      const filled = [...words];
+      let curIdx = 0;
+      while (curIdx < uncoveredSegs.length) {
+        let endIdx = curIdx;
+        while (endIdx + 1 < uncoveredSegs.length && uncoveredSegs[endIdx + 1].start - uncoveredSegs[endIdx].end <= 1.2) {
+          endIdx++;
+        }
+        const holeSegs = uncoveredSegs.slice(curIdx, endIdx + 1);
+        const holeStart = holeSegs[0].start;
+        const holeEnd = holeSegs[holeSegs.length - 1].end;
+        const holeDur = holeSegs.reduce((a, g) => a + (g.end - g.start), 0);
+        curIdx = endIdx + 1;
+        if (holeDur < 1.8) continue;
+
+        // Determine proportional script slice strictly BEFORE any word after holeEnd and AFTER any word before holeStart
+        let sLo = 0;
+        let sHi = scriptTokens.length;
+        const wordBefore = words.filter((w) => w.end <= holeStart + 0.25).pop();
+        const wordAfter = words.find((w) => w.start >= holeEnd - 0.25);
+        const cleanCmp = (t) => String(t || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (wordBefore) {
+          const target = cleanCmp(wordBefore.text);
+          const estPos = Math.floor(((wordBefore.end - segs[0].start) / Math.max(0.5, totalSpeech)) * scriptTokens.length);
+          let best = estPos, bestDist = Infinity;
+          for (let k = Math.max(0, estPos - 24); k < Math.min(scriptTokens.length, estPos + 24); k++) {
+            if (cleanCmp(scriptTokens[k]) === target && Math.abs(k - estPos) < bestDist) {
+              bestDist = Math.abs(k - estPos);
+              best = k + 1;
+            }
+          }
+          sLo = best;
+        }
+        if (wordAfter) {
+          const target = cleanCmp(wordAfter.text);
+          const estPos = Math.floor(((wordAfter.start - segs[0].start) / Math.max(0.5, totalSpeech)) * scriptTokens.length);
+          let best = estPos, bestDist = Infinity;
+          for (let k = Math.max(sLo, estPos - 24); k < Math.min(scriptTokens.length, estPos + 24); k++) {
+            if (cleanCmp(scriptTokens[k]) === target && Math.abs(k - estPos) < bestDist) {
+              bestDist = Math.abs(k - estPos);
+              best = k;
+            }
+          }
+          sHi = Math.max(sLo, best);
+        }
+        const slice = scriptTokens.slice(sLo, sHi);
+        if (slice.length >= 2) {
+          filled.push(...distributeWordsAcrossActiveSpeech(slice, holeStart, holeEnd, holeSegs));
+        }
+      }
+      filled.sort((a, b) => a.start - b.start);
+      for (let k = 1; k < filled.length; k++) {
+        if (filled[k].start < filled[k - 1].end) filled[k].start = filled[k - 1].end;
+        if (filled[k].end <= filled[k].start) filled[k].end = Number((filled[k].start + 0.04).toFixed(3));
+      }
+      return filled;
+    }
+
     // Per-scene local spelling & number check: cross-checks each locked scene's words directly against its own scriptCue
     function refineWordsPerSceneCues(images, whisperWords) {
       if (!Array.isArray(images) || !images.length || !Array.isArray(whisperWords) || !whisperWords.length) {
         return whisperWords;
       }
       const n = images.length;
-      const sceneRanges = [];
-      for (let s = 0; s < n; s++) {
-        const wStart = s === 0
-          ? 0
-          : (typeof images[s].lockedWordIdx === 'number' && images[s].lockedWordIdx > 0
-            ? images[s].lockedWordIdx
-            : whisperWords.findIndex((w) => (w.start + w.end) * 0.5 >= images[s].start));
-        sceneRanges.push(wStart === -1 ? whisperWords.length : wStart);
+      const sceneRanges = [0];
+      for (let s = 1; s < n; s++) {
+        const prev = sceneRanges[s - 1];
+        let cand = (typeof images[s].lockedWordIdx === 'number' && images[s].lockedWordIdx > 0)
+          ? images[s].lockedWordIdx
+          : whisperWords.findIndex((w, idx) => idx >= prev && (w.start + w.end) * 0.5 >= images[s].start);
+        if (cand === -1) cand = prev;
+        sceneRanges.push(Math.max(prev, Math.min(whisperWords.length, cand)));
       }
 
       const rebuilt = [];
@@ -5885,6 +6013,7 @@
             ? parseScriptEntries(el.scriptInput.value).entries.map((e) => e.text).join(' ')
             : '');
         if (canonicalScript) {
+          words = ensureFullSpeechCaptionCoverage(words, canonicalScript, state.speechSegments, state.voiceover.duration);
           words = correctWordsWithScriptSpelling(words, canonicalScript);
         }
 
