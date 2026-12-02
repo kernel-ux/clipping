@@ -506,12 +506,12 @@
         </div>
         <select id="videoSpeedSelect" class="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] font-bold text-yellow-300 focus:border-yellow-400 focus:outline-none" title="Pitch-preserved playback & export speed">
           <option value="0.85">0.85x Slow</option>
-          <option value="1.0">1.0x Normal</option>
+          <option value="1.0" selected>1.0x Crystal Clear</option>
           <option value="1.05">1.05x Crisp</option>
           <option value="1.1">1.1x Punchy</option>
-          <option value="1.15" selected>1.15x ★ Best</option>
-          <option value="1.2">1.2x Fast</option>
-          <option value="1.25">1.25x Rapid</option>
+          <option value="1.15">1.15x Fast</option>
+          <option value="1.2">1.2x Rapid</option>
+          <option value="1.25">1.25x Speed</option>
           <option value="1.35">1.35x Turbo</option>
           <option value="1.5">1.5x Max</option>
         </select>
@@ -805,7 +805,7 @@
       breathFeel: 'natural',
       captionStyle: 'yellow-pill',
       captionYPercent: 78,
-      playbackSpeed: 1.15,
+      playbackSpeed: 1.0,
       syncOffsetSec: 0,
       imageOffsetSec: 0,
       captionOffsetSec: 0,
@@ -1167,7 +1167,7 @@
         state.breathFeel = saved.breathFeel || 'natural';
         state.captionStyle = saved.captionStyle || 'yellow-pill';
         state.captionYPercent = saved.captionYPercent || 78;
-        state.playbackSpeed = saved.playbackSpeed || 1.15;
+        state.playbackSpeed = saved.playbackSpeed || 1.0;
         state.syncOffsetSec = saved.syncOffsetSec || 0;
         state.imageOffsetSec = saved.imageOffsetSec || 0;
         state.captionOffsetSec = saved.captionOffsetSec || 0;
@@ -7186,9 +7186,9 @@
     // =========================================================================
     function wsolaTimeStretchChannel(input, sampleRate, speed) {
       if (Math.abs(speed - 1.0) < 0.005) return new Float32Array(input);
-      const winLen = Math.max(64, Math.round(sampleRate * 0.032) & ~1);
+      const winLen = Math.max(64, Math.round(sampleRate * 0.022) & ~1);
       const halfWin = winLen / 2;
-      const searchRad = Math.round(sampleRate * 0.008);
+      const searchRad = Math.round(sampleRate * 0.015);
       const outLen = Math.max(winLen, Math.round(input.length / speed));
       const out = new Float32Array(outLen);
       const norm = new Float32Array(outLen);
@@ -7216,8 +7216,9 @@
             const maxCand = Math.min(input.length - halfWin - 1, idealIn + searchRad);
             let bestScore = -Infinity;
             const normRad = Math.max(1, searchRad);
+            const sqrtRef = Math.sqrt(eRef);
 
-            // Coarse pass (step 4) using Normalized Cross-Correlation (NCC) + continuity bias
+            // Coarse pass (step 4) using NCC + amplitude-balance guard (prevents double-hit consonant echo)
             for (let cand = minCand; cand <= maxCand; cand += 4) {
               let corr = 0;
               let eCand = 0;
@@ -7228,8 +7229,10 @@
                 eCand += b * b;
               }
               if (eCand < 1e-6) continue;
-              const ncc = corr / Math.sqrt(eRef * eCand);
-              const score = ncc - 0.04 * (Math.abs(cand - idealIn) / normRad);
+              const sqrtCand = Math.sqrt(eCand);
+              const ncc = corr / (sqrtRef * sqrtCand);
+              const rmsDiff = Math.abs(sqrtRef - sqrtCand) / Math.max(1e-4, sqrtRef + sqrtCand);
+              const score = ncc - 0.16 * rmsDiff - 0.03 * (Math.abs(cand - idealIn) / normRad);
               if (score > bestScore) {
                 bestScore = score;
                 bestIn = cand;
@@ -7245,6 +7248,7 @@
                 const rv = input[prevInEnd + k];
                 eRefFine += rv * rv;
               }
+              const sqrtRefFine = Math.sqrt(Math.max(1e-8, eRefFine));
               let fineBest = bestIn;
               let fineScore = -Infinity;
               for (let cand = fLo; cand <= fHi; cand++) {
@@ -7257,8 +7261,10 @@
                   eCand += b * b;
                 }
                 if (eCand < 1e-6) continue;
-                const ncc = corr / Math.sqrt(Math.max(1e-8, eRefFine) * eCand);
-                const score = ncc - 0.04 * (Math.abs(cand - idealIn) / normRad);
+                const sqrtCand = Math.sqrt(eCand);
+                const ncc = corr / (sqrtRefFine * sqrtCand);
+                const rmsDiff = Math.abs(sqrtRefFine - sqrtCand) / Math.max(1e-4, sqrtRefFine + sqrtCand);
+                const score = ncc - 0.16 * rmsDiff - 0.03 * (Math.abs(cand - idealIn) / normRad);
                 if (score > fineScore) {
                   fineScore = score;
                   fineBest = cand;
