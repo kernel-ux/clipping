@@ -849,6 +849,10 @@
     let webBgmGain = null;
     let webAudioStartCtxTime = 0;
     let webAudioStartOffset = 0;
+    let webAudioWallStartPerf = 0;
+    let webAudioPendingPerf = 0;
+    let webAudioLastCtxClock = -1;
+    let webAudioLastClockPerf = 0;
 
     let saveTimer = null;
     let scriptSyncTimer = null;
@@ -2264,12 +2268,51 @@
       return best;
     }
 
+    function trimLeadingDeadSilenceBuffer(audioBuffer, keepLeadSec = 0.05) {
+      if (!audioBuffer || audioBuffer.duration < 0.8) return audioBuffer;
+      const sr = audioBuffer.sampleRate;
+      const chs = audioBuffer.numberOfChannels || 1;
+      const maxScan = Math.min(audioBuffer.length, Math.floor(sr * 1.8));
+      let firstAudible = -1;
+      for (let i = 0; i < maxScan; i++) {
+        for (let c = 0; c < chs; c++) {
+          if (Math.abs(audioBuffer.getChannelData(c)[i]) >= 0.0035) {
+            firstAudible = i;
+            break;
+          }
+        }
+        if (firstAudible !== -1) break;
+      }
+      const trimThreshold = Math.floor(sr * 0.14);
+      const keepSamples = Math.floor(sr * keepLeadSec);
+      if (firstAudible <= trimThreshold) return audioBuffer;
+
+      const cutIdx = Math.max(0, firstAudible - keepSamples);
+      const newLen = Math.max(Math.floor(sr * 0.3), audioBuffer.length - cutIdx);
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = webAudioCtx || (Ctx ? new Ctx() : null);
+      if (!ctx) return audioBuffer;
+      const out = ctx.createBuffer(chs, newLen, sr);
+      const fadeSamples = Math.min(Math.floor(sr * 0.006), keepSamples);
+      for (let c = 0; c < chs; c++) {
+        const dst = out.getChannelData(c);
+        dst.set(audioBuffer.getChannelData(c).subarray(cutIdx, cutIdx + newLen));
+        for (let k = 0; k < fadeSamples; k++) {
+          dst[k] *= 0.5 * (1 - Math.cos((Math.PI * (k + 0.5)) / fadeSamples));
+        }
+      }
+      return out;
+    }
+
     async function loadVoiceoverBlob(blob, name = 'voiceover.wav', existingId = null, skipSave = false) {
       const prevVoiceInfo = el.voiceInfoText.textContent;
       try {
         el.voiceInfoText.textContent = `Decoding ${name}...`;
         pausePlayback();
-        const audioBuffer = await decodeAudioBlob(blob);
+        let audioBuffer = await decodeAudioBlob(blob);
+        if (!skipSave) {
+          audioBuffer = trimLeadingDeadSilenceBuffer(audioBuffer, 0.05);
+        }
         const pcm16k = await extractMono16kPcm(audioBuffer);
         const speechSegments = detectSpeechSegmentsFromPcm(pcm16k, 16000);
         const wavBlob = audioBufferToWavBlob(audioBuffer);
@@ -2298,6 +2341,7 @@
         el.voiceAudioEl.volume = state.voiceVolume;
         el.voiceAudioEl.src = wavUrl;
         el.voiceAudioEl.load();
+        try { el.voiceAudioEl.currentTime = 0; } catch {}
         applyPitchPreservation(el.voiceAudioEl, state.playbackSpeed);
 
         el.voiceInfoText.textContent = `${name} · ${formatTime(audioBuffer.duration)}`;
@@ -6868,22 +6912,39 @@
       const dur = getTotalDuration();
       const clamped = Math.max(0, Math.min(dur, offsetSec));
       const rate = state.playbackSpeed || 1.15;
+      const initPerf = performance.now();
+      activeAudioMode = 'webaudio_pending';
+      webAudioStartOffset = clamped;
+      webAudioPendingPerf = initPerf;
+      webAudioWallStartPerf = initPerf;
+      playAnchorMediaTime = clamped;
+      playAnchorPerfTime = initPerf;
+      smoothClockSec = clamped;
+      lastTickPerf = initPerf;
 
       try {
         const Ctx = window.AudioContext || window.webkitAudioContext;
         if (!webAudioCtx) webAudioCtx = new Ctx();
+        // Trigger resume synchronously inside the click gesture BEFORE WSOLA allocation
+        const pendingResume = webAudioCtx.state === 'suspended' ? webAudioCtx.resume().catch(() => {}) : null;
 
         const stretchedBuf = useStretchedWsola ? getOrBuildStretchedVoiceBuffer(rate) : null;
         const usingWsola = !!stretchedBuf;
 
         const schedulePlayback = () => {
           if (sessionId !== playbackSessionId || !state.isPlaying || activeAudioMode === 'html') return;
+          const nowP = performance.now();
           const startAt = webAudioCtx.currentTime + 0.045;
           activeAudioMode = usingWsola ? 'webaudio_wsola' : 'webaudio';
           webAudioStartCtxTime = startAt;
           webAudioStartOffset = clamped;
+          webAudioWallStartPerf = nowP + 45;
+          webAudioLastCtxClock = webAudioCtx.currentTime;
+          webAudioLastClockPerf = nowP;
+          playAnchorMediaTime = clamped;
+          playAnchorPerfTime = webAudioWallStartPerf;
           smoothClockSec = clamped;
-          lastTickPerf = performance.now();
+          lastTickPerf = nowP;
 
           if (state.voiceover?.audioBuffer && clamped < state.voiceover.duration) {
             webVoiceSrc = webAudioCtx.createBufferSource();
@@ -6919,19 +6980,26 @@
         if (webAudioCtx.state === 'suspended') {
           activeAudioMode = 'webaudio_pending';
           webAudioStartOffset = clamped;
+          webAudioPendingPerf = performance.now();
+          playAnchorMediaTime = clamped;
+          playAnchorPerfTime = webAudioPendingPerf;
           smoothClockSec = clamped;
           fallbackCheckTimer = setTimeout(() => {
             if (sessionId === playbackSessionId && state.isPlaying && activeAudioMode === 'webaudio_pending') {
-              startHtmlAudioEngineFrom(clamped, sessionId);
+              startHtmlAudioEngineFrom(getLivePlaybackTime(performance.now()), sessionId, false);
             }
-          }, 450);
-          webAudioCtx.resume().then(() => {
+          }, 260);
+          (pendingResume || webAudioCtx.resume()).then(() => {
             if (fallbackCheckTimer) { clearTimeout(fallbackCheckTimer); fallbackCheckTimer = null; }
-            schedulePlayback();
+            if (webAudioCtx.state === 'running') {
+              schedulePlayback();
+            } else if (sessionId === playbackSessionId && state.isPlaying && activeAudioMode === 'webaudio_pending') {
+              startHtmlAudioEngineFrom(getLivePlaybackTime(performance.now()), sessionId, false);
+            }
           }).catch(() => {
             if (fallbackCheckTimer) { clearTimeout(fallbackCheckTimer); fallbackCheckTimer = null; }
             if (sessionId === playbackSessionId && state.isPlaying) {
-              startHtmlAudioEngineFrom(clamped, sessionId);
+              startHtmlAudioEngineFrom(getLivePlaybackTime(performance.now()), sessionId, false);
             }
           });
         } else {
@@ -6939,11 +7007,11 @@
         }
       } catch (err) {
         console.warn('Web Audio engine error, falling back to HTML audio:', err);
-        startHtmlAudioEngineFrom(clamped, sessionId);
+        startHtmlAudioEngineFrom(clamped, sessionId, false);
       }
     }
 
-    function startHtmlAudioEngineFrom(offsetSec, sessionId) {
+    function startHtmlAudioEngineFrom(offsetSec, sessionId, allowWebAudioRetry = true) {
       if (sessionId !== playbackSessionId || !state.isPlaying) return;
       stopWebAudioFallback();
       const rate = state.playbackSpeed || 1.15;
@@ -6984,20 +7052,22 @@
             lastAudioClockPerf = performance.now();
             smoothClockSec = curA;
           }).catch(() => {
-            if (sessionId === playbackSessionId && state.isPlaying) {
+            if (allowWebAudioRetry && sessionId === playbackSessionId && state.isPlaying) {
               startWebAudioFallbackFrom(clamped, sessionId, false);
             }
           });
         }
 
-        fallbackCheckTimer = setTimeout(() => {
-          if (sessionId !== playbackSessionId || !state.isPlaying || activeAudioMode !== 'html') return;
-          const stuck = el.voiceAudioEl.paused || !!el.voiceAudioEl.error || (el.voiceAudioEl.readyState < 2 && Math.abs(el.voiceAudioEl.currentTime - clamped) < 0.005);
-          if (stuck) {
-            try { el.voiceAudioEl.pause(); } catch {}
-            startWebAudioFallbackFrom(state.currentTime, sessionId, false);
-          }
-        }, 900);
+        if (allowWebAudioRetry) {
+          fallbackCheckTimer = setTimeout(() => {
+            if (sessionId !== playbackSessionId || !state.isPlaying || activeAudioMode !== 'html') return;
+            const stuck = el.voiceAudioEl.paused || !!el.voiceAudioEl.error || (el.voiceAudioEl.readyState < 2 && Math.abs(el.voiceAudioEl.currentTime - clamped) < 0.005);
+            if (stuck) {
+              try { el.voiceAudioEl.pause(); } catch {}
+              startWebAudioFallbackFrom(state.currentTime, sessionId, false);
+            }
+          }, 900);
+        }
       } else {
         try { el.voiceAudioEl.pause(); } catch {}
       }
@@ -7046,40 +7116,68 @@
       lastTickPerf = now;
 
       if (activeAudioMode === 'webaudio_pending') {
-        return webAudioStartOffset;
+        const waitSec = Math.max(0, (now - webAudioPendingPerf) / 1000);
+        smoothClockSec = webAudioStartOffset + Math.max(0, waitSec - 0.045) * rate;
+        return smoothClockSec;
       }
 
       if ((activeAudioMode === 'webaudio_wsola' || activeAudioMode === 'webaudio') && webAudioCtx) {
+        const wallElapsed = Math.max(0, (now - webAudioWallStartPerf) / 1000);
+        const maxAllowedElapsed = wallElapsed + 0.25;
         let speakerCtxT = null;
-        if (typeof webAudioCtx.getOutputTimestamp === 'function') {
+        if (webAudioCtx.state === 'running' && typeof webAudioCtx.getOutputTimestamp === 'function') {
           const ts = webAudioCtx.getOutputTimestamp();
-          if (ts && Number.isFinite(ts.contextTime) && Number.isFinite(ts.performanceTime) && ts.contextTime > 0 && ts.performanceTime > 0) {
-            speakerCtxT = ts.contextTime + (now - ts.performanceTime) / 1000;
+          const tsAgeMs = ts && Number.isFinite(ts.performanceTime) ? (now - ts.performanceTime) : Infinity;
+          if (
+            ts &&
+            Number.isFinite(ts.contextTime) &&
+            Number.isFinite(ts.performanceTime) &&
+            ts.contextTime > 0 &&
+            ts.performanceTime >= webAudioWallStartPerf - 400 &&
+            tsAgeMs >= -50 &&
+            tsAgeMs <= 250
+          ) {
+            speakerCtxT = ts.contextTime + tsAgeMs / 1000;
           }
         }
         if (speakerCtxT === null) {
           const lat = (Number.isFinite(webAudioCtx.outputLatency) && webAudioCtx.outputLatency > 0)
             ? webAudioCtx.outputLatency
             : (Number.isFinite(webAudioCtx.baseLatency) ? webAudioCtx.baseLatency : 0.025);
-          speakerCtxT = webAudioCtx.currentTime - lat;
+          speakerCtxT = (webAudioCtx.currentTime || 0) - lat;
         }
-        const elapsed = Math.max(0, speakerCtxT - webAudioStartCtxTime);
+        if (speakerCtxT > webAudioLastCtxClock + 0.0005 && speakerCtxT > webAudioStartCtxTime) {
+          const rawElapsed = speakerCtxT - webAudioStartCtxTime;
+          if (rawElapsed <= maxAllowedElapsed) {
+            webAudioLastCtxClock = speakerCtxT;
+            webAudioLastClockPerf = now;
+            smoothClockSec = webAudioStartOffset + rawElapsed * rate;
+            return smoothClockSec;
+          }
+        }
+        // If browser AudioContext hardware clock stays stalled/suspended/erratic, keep preview playing via wall-clock!
+        if (now > webAudioWallStartPerf + 220 && now - webAudioLastClockPerf >= 220) {
+          smoothClockSec = webAudioStartOffset + wallElapsed * rate;
+          return smoothClockSec;
+        }
+        const elapsed = Math.max(0, Math.min(maxAllowedElapsed, speakerCtxT - webAudioStartCtxTime));
         smoothClockSec = webAudioStartOffset + elapsed * rate;
         return smoothClockSec;
       }
 
-      if (state.voiceover?.wavUrl && el.voiceAudioEl.src && state.currentTime < state.voiceover.duration) {
+      const maxHtmlT = playAnchorMediaTime + (Math.max(0, (now - playAnchorPerfTime) / 1000) + 0.35) * rate;
+      if (activeAudioMode === 'html' && state.voiceover?.wavUrl && el.voiceAudioEl.src && state.currentTime < state.voiceover.duration) {
         if (Math.abs(el.voiceAudioEl.playbackRate - rate) > 0.005) {
           applyPitchPreservation(el.voiceAudioEl, rate);
         }
-        if (el.voiceAudioEl.ended) {
+        if (el.voiceAudioEl.ended && (now - playAnchorPerfTime) > 250 && el.voiceAudioEl.currentTime >= Math.max(0, state.voiceover.duration - 0.2)) {
           smoothClockSec = state.voiceover.duration;
           return smoothClockSec;
         }
 
         if (!el.voiceAudioEl.paused && !el.voiceAudioEl.seeking && el.voiceAudioEl.readyState >= 2) {
           const audioT = el.voiceAudioEl.currentTime;
-          if (Number.isFinite(audioT)) {
+          if (Number.isFinite(audioT) && audioT <= maxHtmlT) {
             const fresh = Math.abs(audioT - lastAudioClockVal) > 0.0005;
             if (fresh) {
               lastAudioClockVal = audioT;
@@ -7094,16 +7192,20 @@
               const estLat = (webAudioCtx && Number.isFinite(webAudioCtx.outputLatency) && webAudioCtx.outputLatency > 0)
                 ? webAudioCtx.outputLatency
                 : 0.032;
-              const targetT = Math.max(0, audioT - estLat * rate);
+              const targetT = Math.min(maxHtmlT, Math.max(0, audioT - estLat * rate));
               const drift = targetT - c;
               if (Math.abs(drift) > 0.14) c = targetT;
               else c += drift * 0.22;
             }
-            smoothClockSec = c;
-            return Math.max(0, Math.min(state.voiceover.duration, smoothClockSec));
+            smoothClockSec = Math.min(maxHtmlT, c);
+            if (fresh || sampleAge < 0.35) {
+              return Math.max(0, Math.min(state.voiceover.duration, smoothClockSec));
+            }
           }
         }
-        return lastAudioClockVal;
+        if (now - lastAudioClockPerf < 350 && lastAudioClockVal > playAnchorMediaTime && lastAudioClockVal <= maxHtmlT) {
+          return lastAudioClockVal;
+        }
       }
 
       const elapsedSec = Math.max(0, (now - playAnchorPerfTime) / 1000);
@@ -7138,6 +7240,7 @@
       state.isPlaying = true;
       el.playPauseIcon.textContent = '⏸';
       el.playPauseLabel.textContent = 'Pause';
+      lastUiDomSyncPerf = 0;
       startAudioEngineFrom(state.currentTime);
       lastRenderedFramePerf = 0;
       rafPlaybackId = requestAnimationFrame(tickPlayback);
